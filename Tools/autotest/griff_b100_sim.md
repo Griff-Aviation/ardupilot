@@ -239,12 +239,125 @@ The reason codes below are what the NAMED_VALUE block reports.
 | `PWRSTAT` | 1 both ON, 0 both OFF, 9 mixed/stale | `inject pwr-mixed` |
 | `CUBEHBTO` | 1 = no Cube heartbeat for 5 s | `inject cube-loss` |
 | `MVPARSETO` | 1 = bytes arriving, nothing parsing | `inject parse-timeout` |
-| `CLAWLDKG`/`CLAWSTAT` | -999 = stale > 5 s | `inject claw-stale` |
+| `CLAWLDKG`/`CLAWSTAT` | see [Griff Claw](#griff-claw) | `claw ...`, `pd11 ...`, `inject claw-stale` |
+| `PDINSTAT` | `10*PD11 + PD12`, the physical pins | `pd11 high|low` |
 | `U7ERR`/`U7RXSTA` | HAL error / 32 READY, 34 BUSY_RX | `inject uart7-err` |
 | `CANBO`/`CANEV`/`CANLEC` | bus-off and last-error counters | `can-busoff` |
 
 Any published field can also be pinned outright with `force <FIELD> <value>`, and
 `clear all` returns everything to the plant.
+
+## Griff Claw
+
+The claw data comes from component 25, exactly as the real B100 sends it;
+ArduPilot only routes it. What B100 knows and publishes is taken from
+G135-B100-2022 v1.6.3 (`main`). The physical claw (how long it takes to move,
+its own arm switch, load in kg x10) is taken from the claw MCU firmware,
+`GRIFF-CLAW` `Core/Src/main.c` and `stm32f0xx_it.c`, and only where B100 does
+not say. Where the two disagree, B100 wins.
+
+### What goes on the wire
+
+| Field | Type | Rate | Value |
+| --- | --- | --- | --- |
+| `CLAWSTAT` | NAMED_VALUE_FLOAT | 5 Hz | the claw's 16-bit status word as a float. **Bit 8 = actuator position: 1 open, 0 closed**, so `256.0` = open and `0.0` = closed. `-999` = stale |
+| `CLAWLDKG` | NAMED_VALUE_FLOAT | 5 Hz | load in kg, one decimal (B100 divides the claw's kg x10 by 10). `-999` = stale |
+
+Both fields are sent **only while B100 believes a claw is fitted**: the claw
+announces payload type 1 on CAN. An aircraft with no claw never sends either
+field. `CLAWSTAT` is always sent as a float, even without `--all-float`, as B100
+does.
+
+The other high-byte bits have names in `payload.hpp` (9 `actuator_command`,
+10 `actuator_power`, 11 `armed_state`, 12 `rx_message_status`, ...), but their
+polarity is unconfirmed, so they stay **0** unless you pass `--claw-status-bits`
+or type `claw bits on`. With that on, the sim sets 9 = commanded open, 10 = motor
+running, 11 = armed, 12 = 1. Treat these meanings as **provisional**: they come
+from the claw firmware, whose own comments give two different bit maps. The low
+byte is unknown and always 0. GGC uses bit 8 only.
+
+### Lifecycle (B100 `payload.cpp`, `GA_mavlink.cpp`)
+
+| Event | What the GCS sees |
+| --- | --- |
+| boot or `claw fit` | nothing for the announce delay (`--claw-announce`, 2 s), then both fields at 5 Hz |
+| claw stops sending status (`inject claw-stale`) | last values for 5 s, then `-999`. The claw keeps announcing itself, so B100 never times it out and `-999` holds until status frames resume |
+| `claw unplug` | last values for 5 s, then `-999`, then **nothing** once the payload timeout expires (200 s on the board; `--payload-timeout` / `claw timeout <s>` to shorten it) |
+| `claw none` | nothing, immediately. This is what a board booted without a claw shows; it skips the 200 s wait |
+
+### Commands and motion
+
+`MAV_CMD 6220` to 1/25 sets the state: `param1=1` open, `param1=0` close, and
+anything else gets `MAV_RESULT_DENIED`. It is ACKed **ACCEPTED as soon as B100
+latches it**, even if the claw is absent, disarmed or never moves. GGC has to
+watch bit 8 to know whether the claw actually moved. On the console,
+`payload on|off` does the same latch without the ACK.
+
+B100 keeps a commanded state (`payload.command[0]`) and re-sends it to the claw
+every 100 ms. The claw keeps its actual position separately:
+
+- A move takes the travel time (`--claw-travel`, default 3.2 s). The claw
+  firmware cuts the motor after 16 ticks of its 200 ms timer, so 3.0-3.2 s.
+  Bit 8 flips when the travel completes.
+- Commanding the position the claw is already in does nothing.
+- The claw ignores commands while it is moving. Because B100 keeps re-sending,
+  a reversal sent mid-travel runs as soon as the first move finishes.
+- **Disarmed** (`claw arm off`, the claw's own switch): 6220 is still ACKed
+  ACCEPTED, but the claw does not move. Arming it again while open is latched
+  makes it open, because B100 is still sending the command.
+- At boot `command[0]` is 0, so B100 commands *close* from the start, even
+  though `GFPLD` reads -1.
+
+**PD11** (`pd11 high|low`) is a level input that also commands the claw. Only a
+change counts, and the last change wins against 6220, so it moves the claw with
+no GGC command. `PDINSTAT` shows the pin (`10` = PD11 high). PD11 does **not**
+change `GFPLD`/`GFSTATE`: B100 writes those only from 6220, so after a PD11 open
+they still show the last 6220 command.
+
+`GFPLD`/`GFSTATE` follow the latched command, never the position.
+
+### Load
+
+`claw load <kg>` sets the payload mass (default `--claw-load`, 12.4).
+`claw attach`/`detach` put a payload in the jaws or take it out. A payload is
+carried only while the claw is **closed**. Opening drops it, and the reading
+falls to 0.0 within about a second. After a close the reading stays 0.0 until
+you `claw attach` again. Small sine noise is added while loaded. The reading is
+never negative and always has one decimal. Try `claw load 7.5` (GGC shows
+`07.5 kg`) and `claw load 99.9` (the top of GGC's `xx.x kg` field).
+
+`force CLAWSTAT <v>` / `force CLAWLDKG <v>` still pin a value. A pinned claw field
+is published even when no claw is fitted, because it is an explicit override.
+
+### `scenario claw`
+
+One command walks GGC through every claw state, narrating what GGC should show
+at each step. The payload timeout is set to 15 s for the run and restored at the
+end:
+
+| t (s) | Step | Wire |
+| --- | --- | --- |
+| 0 | no claw | no CLAW fields |
+| 4 | fitted, closed on 12.4 kg | from ~6 s: `CLAWSTAT 0`, `CLAWLDKG 12.4` |
+| 10 | open command | `256` at ~13.4 s, load falls to `0.0` |
+| 16 | close command | `0` at ~19.4 s, load stays `0.0` |
+| 21 | 7.5 kg payload attached | `CLAWLDKG 7.5` |
+| 24 | PD11 high (uncommanded open) | `PDINSTAT 10`, `256` at ~27.4 s, `GFPLD` stays 0 |
+| 29 | PD11 low (uncommanded close) | `0` at ~32.4 s |
+| 34-35 | disarmed, then open command | bit 8 never flips; GGC should say "did not open" after 5 s |
+| 44 | `claw-stale` for 9 s | `-999` from ~49 s to 53 s |
+| 56 | unplugged | `-999` from ~61 s, fields stop at ~71 s |
+
+Sniffed on SITL (Griff30), probe clock about 1 s ahead of the sim:
+
+     7.26  CLAWLDKG=12.4  CLAWSTAT=0.0 (bit8=0 CLOSED)
+    14.49  CLAWSTAT=256.0 (bit8=1 OPEN)    16.13 CLAWLDKG=0.0
+    20.67  CLAWSTAT=0.0   (bit8=0 CLOSED)
+    25.85  PDINSTAT=10    28.53 CLAWSTAT=256.0 (GFSTATE stays 990)
+    31.00  PDINSTAT=0     33.48 CLAWSTAT=0.0
+    36.15  GFSTATE=991    (no CLAWSTAT change: disarmed)
+    50.16  CLAWSTAT=-999  CLAWLDKG=-999    54.28 back to 0.0
+    62.10  CLAWSTAT=-999  CLAWLDKG=-999    72.01 last CLAW field
 
 ## Scenarios
 
@@ -252,7 +365,7 @@ Any published field can also be pinned outright with `force <FIELD> <value>`, an
 
 `nominal`, `gen-loss`, `transient`, `latch`, `reserve-low`, `priority`,
 `invalid`, `freja-bridge`, `op-unavail`, `stale-link`, `all-states`,
-`b100-faults`.
+`b100-faults`, `claw`.
 
 `freja-bridge` walks the `TUNNEL` bridge state through 1 → 0 → 2 and then through
 the rejected-frame path, dumping the payloads at each step. `op-unavail` shows

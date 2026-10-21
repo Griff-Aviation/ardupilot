@@ -27,6 +27,10 @@ which means, faithfully:
   * PWRSTAT is battery transistor feedback, not the commanded state, so it
     passes through 9 (mixed/stale) before settling to 1 or 0
   * GFSTATE packs as 100*MAIN + 10*NAV + PLD with 9 for unknown (999 at boot)
+  * CLAWSTAT/CLAWLDKG go out only while a Griff Claw is announced on CAN;
+    6220 latches a command the claw then follows (or not -- disarmed, absent,
+    mid-travel) over its travel time, PD11 commands it too, and a silent claw
+    reads -999 after 5 s and disappears after the 200 s payload timeout
   * on a hybrid airframe, the Freja EMU's telemetry leaves the board as two
     private MAVLink TUNNEL payloads every 200 ms -- 0x8001 HybridStatus (22 B)
     and 0x8002 Operator (29 B), broadcast to 0/0, unsigned big-endian, with
@@ -245,6 +249,36 @@ FLT_TIME_NOMINAL_S = 180.0  # HYBFLTIME is "Forced Landing Time"
 CLAW_LOAD_KG = 12.4
 STALE_SENTINEL = -999.0     # CLAWLDKG / CLAWSTAT stale marker
 
+# ------------------------------------------------------------- Griff Claw
+# What B100 knows and publishes is from G135-B100-2022 v1.6.3: payload.{hpp,cpp}
+# (type detection, status word, 200 s timeout, command re-sent every 100 ms),
+# GA_mavlink.cpp (the 5 Hz ClawLoadCellBroadcastTimer block and 6220) and
+# project_main.cpp (PD11). The physical claw -- travel time, its own arm switch,
+# load in kg x10 -- is from the claw MCU firmware, GRIFF-CLAW Core/Src/main.c
+# and stm32f0xx_it.c, used only where B100 says nothing.
+PAYLOAD_NONE, PAYLOAD_CLAW = 0, 1   # payload::payloadNone / payload::griffClaw
+PAYLOAD_TIMEOUT_S = 200.0   # payloadTimeout: no payload CAN for this long -> none
+CLAW_ANNOUNCE_S = 2.0       # claw power-up until its first CAN frame reaches B100
+# The claw's TIM3 interrupt (16 MHz / 320 / 10001 = 5 Hz) sends the type
+# announce and the status frame back to back on every tick.
+CLAW_CAN_HZ = 5.0
+# ACTUATOR_SHUTOFF = 15: the motor is cut when the 200 ms tick counter, started
+# at 0 by the command, passes 15 -- 16 ticks, 3.0-3.2 s depending on the phase
+# of the first one. The claw ignores every command while that counter runs.
+CLAW_TRAVEL_S = 3.2
+CLAW_RELEASE_TAU_S = 0.3    # load cell settling once the jaws let go
+CLAW_KGX10_MAX = 0xFFFF     # status[1] is uint16 kg x10
+
+# The status word: STATUS_BYTE_2 is the high byte, STATUS_BYTE_1 the low byte.
+# Only bit 8 is relied on (by B100's naming and by GGC). Bits 9..12 carry the
+# names payload.hpp gives them, but their polarity is unconfirmed, so they stay
+# 0 unless --claw-status-bits asks for them. The low byte is unknown: always 0.
+CLAW_POSITION_BIT = 1 << 8  # actuator_position: 1 open, 0 closed
+CLAW_COMMAND_BIT = 1 << 9   # actuator_command  (provisional)
+CLAW_POWER_BIT = 1 << 10    # actuator_power    (provisional)
+CLAW_ARMED_BIT = 1 << 11    # armed_state       (provisional)
+CLAW_RX_OK_BIT = 1 << 12    # rx_message_status (provisional)
+
 # Freja operator-telemetry plant. None of these are B100 fields either; they are
 # the quantities the 0x8002 payload carries, modelled plausibly so that a CU
 # decoder has something with the right shape and units to render.
@@ -299,10 +333,12 @@ INT_VALUES = frozenset((
     "CMDLGCNT", "CMDLGID", "CMDLGTGT",
     "GFCMDCNT", "GFCMDID", "GFCMDRES", "GFCMDTGT", "GFCMDSYS", "GFCMDCMP",
     "GFCMDSEQ", "GFSTATE", "GFMAIN", "GFNAV", "GFPLD", "GFGIMBAL", "GFRESET",
-    "PWRSTAT", "PDINSTAT", "CLAWSTAT",
+    "PWRSTAT", "PDINSTAT",
     "CANBO", "CANERRHI", "CANERRLO", "CANRA", "CANRS", "CANEV", "CANLEC",
     "GXVER", "HYBSTAT", "HYBREASON",
 ))
+# CLAWSTAT is deliberately not in INT_VALUES: it is a status word carried as a
+# float, and the GCS decodes it from NAMED_VALUE_FLOAT exactly as B100 sends it.
 
 SWEEP_RANGES = (
     ("ENGRPM", 0.0, 8000.0),
@@ -310,7 +346,7 @@ SWEEP_RANGES = (
     ("GENTEMP", -20.0, 150.0),
     ("BATTRSV", 0.0, 300.0),
     ("HYBFLTIME", 0.0, 180.0),
-    ("CLAWLDKG", 0.0, 40.0),
+    ("CLAWLDKG", 0.0, 99.9),    # GGC renders "xx.x kg"
 )
 SWEEP_ENUMS = (
     ("PWRSTAT", (0, 1, 9)),
@@ -328,7 +364,7 @@ SWEEP_ENUMS = (
     ("U7RXSTA", (32, 34)),
     ("U7TXSTA", (32, 33)),
     ("U7HALRC", (0, 1, 2, 3)),
-    ("CLAWSTAT", (0, 1, -999)),
+    ("CLAWSTAT", (0, CLAW_POSITION_BIT, -999)),    # closed, open, stale
 )
 
 
@@ -454,7 +490,10 @@ class B100:
     """State of the simulated payload/power module."""
 
     def __init__(self, faults=False, fault_after=45.0, fault_duration=60.0,
-                 hybrid=True, reserve_s=RESERVE_FULL_S):
+                 hybrid=True, reserve_s=RESERVE_FULL_S, claw_fitted=True,
+                 claw_load_kg=CLAW_LOAD_KG, claw_travel_s=CLAW_TRAVEL_S,
+                 claw_announce_s=CLAW_ANNOUNCE_S,
+                 payload_timeout_s=PAYLOAD_TIMEOUT_S, claw_status_bits=False):
         self.t = 0.0
         self.faults = faults
         self.fault_after = fault_after
@@ -549,6 +588,34 @@ class B100:
         self.can_restart_ok = 0
         self.can_last_event = -1
 
+        # Griff Claw, the physical side (claw MCU)
+        self.claw_fitted = claw_fitted
+        self.claw_powered_at = 0.0 if claw_fitted else None
+        self.claw_open = False          # actuator position, status bit 8
+        self.claw_move_to = None        # travel in progress, toward this...
+        self.claw_move_end = None       # ...until this time
+        self.claw_armed = True          # the claw's own arm switch
+        self.claw_attached = True       # a payload is in the jaws
+        self.claw_load_kg = claw_load_kg
+        self.claw_kg = claw_load_kg     # what the load cell reads
+        self.claw_travel_s = claw_travel_s
+        self.claw_announce_s = claw_announce_s
+        self.claw_status_bits = claw_status_bits
+        self.claw_can_next = 0.0
+
+        # Griff Claw, as B100 sees it. command[0] is 0 at boot, so B100 sends
+        # "close" every 100 ms from the moment it knows a claw is there, even
+        # though GFPLD still reads -1 (unknown).
+        self.claw_cmd = 0               # payload.command[0]: 6220 or PD11
+        self.pd11 = 0                   # Claw_Command_Input level
+        self.payload_type = PAYLOAD_NONE
+        self.payload_can_at = None      # last payload CAN frame of any kind
+        self.payload_timeout_s = payload_timeout_s
+        self.claw_valid = False         # payload.claw.valid
+        self.claw_updated = None        # payload.claw.updated_ms
+        self.claw_word = 0              # payload.status[0]
+        self.claw_kgx10 = 0             # payload.status[1]
+
     # -------------------------------------------------------------- injection
 
     @property
@@ -622,7 +689,11 @@ class B100:
         elif cmd == CMD_NAV_LIGHTS:
             result = self._cmd_set_state(msg, "nav")
         elif cmd == CMD_PAYLOAD:
+            # ACCEPTED means B100 latched it, nothing more: the claw may be
+            # absent, disarmed or mid-travel and never move
             result = self._cmd_set_state(msg, "payload")
+            if result == mav1.MAV_RESULT_ACCEPTED:
+                self.claw_cmd = self.payload
         elif cmd in GIMBAL_CMDS:
             self.gimbal = cmd
             result = mav1.MAV_RESULT_ACCEPTED
@@ -743,8 +814,155 @@ class B100:
                 self.uart7_restarts += 1
                 self.uart7_test_next = self.t + self.uart7_test_interval_ms / 1000.0
 
+        self._step_claw(dt)
         if self.hybrid:
             self._step_hybrid(dt)
+
+    # ------------------------------------------------------------ Griff Claw
+
+    def command_payload(self, on):
+        """6220 param1=1/0 as handle_command_payload applies it."""
+        self.payload = 1 if on else 0
+        self.claw_cmd = self.payload
+
+    def set_pd11(self, high):
+        """The PD11 level input. Only a change commands the claw (last change
+        wins against 6220), and it moves command[0] without touching GFPLD:
+        handleExternalCommandInputs never writes griffCommandDebug."""
+        level = 1 if high else 0
+        if level != self.pd11:
+            self.pd11 = level
+            self.claw_cmd = level
+
+    def fit_claw(self, is_open=False):
+        """Plug a claw in. It reaches B100 after the announce delay."""
+        if self.claw_fitted:
+            return False
+        self.claw_fitted = True
+        self.claw_powered_at = self.t
+        self.claw_open = is_open
+        if is_open:
+            self.claw_attached = False      # open jaws hold nothing
+        self.claw_kg = self.claw_target_kg()
+        self.claw_can_next = self.t + self.claw_announce_s
+        return True
+
+    def unplug_claw(self):
+        """Pull the claw. B100 holds its last reading for 5 s, publishes -999
+        until payloadTimeout expires, then forgets the claw altogether."""
+        self.claw_fitted = False
+        self.claw_powered_at = None
+        self.claw_move_to = self.claw_move_end = None
+
+    def forget_claw(self):
+        """No claw, and B100 no longer believes in one: what a board booted
+        without a claw shows, without waiting out the 200 s timeout."""
+        self.unplug_claw()
+        self._drop_payload()
+
+    def _drop_payload(self):
+        self.payload_type = PAYLOAD_NONE
+        self.payload_can_at = None
+        self.claw_valid = False         # payload.claw = {}
+        self.claw_updated = None
+
+    def claw_moving(self):
+        return self.claw_move_end is not None
+
+    def claw_target_kg(self):
+        """Load the cell should settle to: only closed jaws carry a payload."""
+        return self.claw_load_kg if self.claw_attached and not self.claw_open else 0.0
+
+    def claw_link(self):
+        """The claw is powered and talking on CAN."""
+        return (self.claw_fitted
+                and self.t - self.claw_powered_at >= self.claw_announce_s)
+
+    def _claw_status_word(self):
+        word = CLAW_POSITION_BIT if self.claw_open else 0
+        if self.claw_status_bits:
+            if self.claw_cmd:
+                word |= CLAW_COMMAND_BIT
+            if self.claw_moving():
+                word |= CLAW_POWER_BIT
+            if self.claw_armed:
+                word |= CLAW_ARMED_BIT
+            word |= CLAW_RX_OK_BIT      # B100's re-sent command validates
+        return word
+
+    def _step_claw(self, dt):
+        # --- the claw MCU: finish a move, then the jaws decide the load
+        if self.claw_moving() and self.t >= self.claw_move_end:
+            self.claw_open = self.claw_move_to
+            self.claw_move_to = self.claw_move_end = None
+            if self.claw_open:
+                self.claw_attached = False  # the payload falls out
+        link = self.claw_link()
+        # B100 re-sends command[0] every 100 ms while it knows a claw is fitted,
+        # and the claw acts on one only when it is armed and not already moving.
+        # So a command that arrives mid-travel or while disarmed is not lost:
+        # the claw acts on the latest one as soon as it is free to.
+        if (link and self.payload_type == PAYLOAD_CLAW and not self.claw_moving()
+                and self.claw_armed and bool(self.claw_cmd) != self.claw_open):
+            self.claw_move_to = bool(self.claw_cmd)
+            self.claw_move_end = self.t + self.claw_travel_s
+        self.claw_kg = max(0.0, lag(self.claw_kg, self.claw_target_kg(), dt,
+                                    CLAW_RELEASE_TAU_S))
+
+        # --- the claw's 5 Hz CAN frames: type announce, then status
+        if link and self.t >= self.claw_can_next:
+            self.claw_can_next = self.t + 1.0 / CLAW_CAN_HZ
+            self.payload_can_at = self.t        # payloadTimeout.reset()
+            self.payload_type = PAYLOAD_CLAW
+            # claw-stale stops the status frame only; the announce still
+            # arrives, so B100 never times the claw out and holds -999
+            if not self.injected("claw-stale"):
+                kg = self.claw_kg
+                if kg > 0.5:
+                    kg += 0.05 * math.sin(self.t / 3.0)
+                self.claw_valid = True
+                self.claw_updated = self.t
+                self.claw_word = self._claw_status_word()
+                self.claw_kgx10 = int(max(0, min(CLAW_KGX10_MAX, round(kg * 10.0))))
+
+        # --- B100's payloadTimeout
+        if (self.payload_type != PAYLOAD_NONE and self.payload_can_at is not None
+                and self.t - self.payload_can_at > self.payload_timeout_s):
+            self._drop_payload()
+
+    def claw_publishing(self):
+        """B100 sends CLAWLDKG/CLAWSTAT only while payload.Type is griffClaw."""
+        return self.payload_type == PAYLOAD_CLAW
+
+    def claw_stale(self):
+        return (self.claw_valid
+                and self.t - self.claw_updated > STALE_S)
+
+    def claw_summary(self):
+        """The claw as each side sees it: physical, B100, and the wire."""
+        if self.claw_fitted:
+            phys = ("%s->%s" % ("open" if self.claw_open else "closed",
+                                "open" if self.claw_move_to else "closed")
+                    if self.claw_moving()
+                    else ("open" if self.claw_open else "closed"))
+            phys += " armed" if self.claw_armed else " DISARMED"
+            phys += (" payload %.1fkg" % self.claw_load_kg
+                     if self.claw_attached else " empty")
+            if not self.claw_link():
+                phys += " (powering up)"
+        else:
+            phys = "not fitted"
+        if not self.claw_publishing():
+            wire = "no CLAW fields"
+        elif self.claw_stale():
+            wire = "CLAWSTAT=-999 CLAWLDKG=-999 (stale %.0fs)" % (
+                self.t - self.claw_updated)
+        else:
+            wire = "CLAWSTAT=%d (bit8=%d) CLAWLDKG=%.1f" % (
+                self.claw_word, (self.claw_word >> 8) & 1, self.claw_kgx10 / 10.0)
+        return ("claw: %s | cmd=%s GFPLD=%d PD11=%d | %s"
+                % (phys, "open" if self.claw_cmd else "close", self.payload,
+                   self.pd11, wire))
 
     def _step_hybrid(self, dt):
         """Step the EMU plant, then resolve the published status."""
@@ -1018,10 +1236,7 @@ class B100:
         cmd_age = -1.0 if self.last_griff_time is None else self.t - self.last_griff_time
         parse_timeout = 1 if (self.injected("parse-timeout")
                               or (rx_age >= 0.0 and pkt_age > STALE_S)) else 0
-        # PD11 mirrors the payload line (last-change-wins), PD12 idles low
-        pd11 = 1 if self.payload == 1 else 0
-        claw_live = self.payload == 1
-        claw_stale = self.injected("claw-stale")
+        claw_stale = self.claw_stale()
         uart7_err = self.injected("uart7-err")
 
         values = {
@@ -1077,10 +1292,11 @@ class B100:
 
             # --- power / IO
             "PWRSTAT": 9 if self.injected("pwr-mixed") else self.pwrstat(),
-            "PDINSTAT": 10 * pd11 + 0,
-            "CLAWLDKG": STALE_SENTINEL if claw_stale else (
-                CLAW_LOAD_KG + 0.05 * math.sin(self.t / 3.0) if claw_live else 0.0),
-            "CLAWSTAT": STALE_SENTINEL if claw_stale else (1 if claw_live else 0),
+            # the physical pins: PD11 is the claw input, PD12 idles low
+            "PDINSTAT": 10 * self.pd11 + 0,
+            # only published while claw_publishing(); see the main loop
+            "CLAWLDKG": STALE_SENTINEL if claw_stale else self.claw_kgx10 / 10.0,
+            "CLAWSTAT": STALE_SENTINEL if claw_stale else float(self.claw_word),
 
             # --- CAN
             "CANBO": self.can_bus_off,
@@ -1125,6 +1341,7 @@ class B100:
                    " (pinned)" if "HYBREASON" in self.forced else "",
                    self.reserve_s, int(self.armed),
                    "  latched" if self.gen_latched else "")
+                + "\n    " + self.claw_summary()
                 + self._bridge_summary())
 
     def _bridge_summary(self):
@@ -1169,7 +1386,9 @@ INJECTIONS = {
                             "payloads and the NAMED_VALUE block"),
     "cube-loss":     (None, "no Cube heartbeat on UART7 -> CUBEHBTO 1"),
     "parse-timeout": (None, "bytes arrive but do not parse -> MVPARSETO 1"),
-    "claw-stale":    (None, "claw data stops updating -> CLAWLDKG/CLAWSTAT -999"),
+    "claw-stale":    (None, "claw status frames stop (the claw still announces "
+                            "itself) -> CLAWLDKG/CLAWSTAT freeze, then -999 "
+                            "after 5 s"),
     "uart7-err":     (None, "UART7 error -> U7ERR 8, U7RXSTA 32"),
     "pwr-mixed":     (None, "battery transistor feedback mixed -> PWRSTAT 9"),
 }
@@ -1178,8 +1397,22 @@ HELP = """commands (one per line, or several separated by ';')
   help                      this list
   status                    print the resolved state
   power on|off              as if Griff command 6200 param1=1/0 arrived
-  nav|payload on|off        as if 6210 / 6220 arrived
-  arm on|off|auto           armed bit: GENERATOR_LOST only latches in flight
+  nav|payload on|off        as if 6210 / 6220 arrived (6220: claw open/close)
+  pd11 high|low             the PD11 claw input; a change commands the claw,
+                            last change wins, GFPLD does not follow it
+  claw                      print the claw as the claw, B100 and the wire see it
+  claw fit [open|closed]    plug a claw in (closed by default); its fields
+                            appear after the announce delay
+  claw unplug               pull it: -999 after 5 s, gone after the timeout
+  claw none                 no claw, and B100 forgets it at once
+  claw arm on|off           the claw's own arm switch; disarmed never moves
+  claw attach|detach        put a payload in the jaws / take it out
+  claw load <kg>            payload mass, e.g. 7.5 or 99.9
+  claw travel <s>           open/close travel time
+  claw timeout <s>          B100 payload timeout (200 s on the board)
+  claw announce <s>         power-up delay before a fitted claw is detected
+  claw bits on|off          publish the provisional status bits 9..12
+  arm on|off|auto          armed bit: GENERATOR_LOST only latches in flight
                             ('auto' follows the Cube heartbeat again)
   reserve <seconds>         set BATTRSV and hold it there
   hyb <0-10> [reason]       pin HYBSTAT (and HYBREASON)
@@ -1328,13 +1561,59 @@ SCENARIOS = {
             (2.0, "inject cube-loss 6"),
             (9.0, "say parser starved: expect MVPARSETO 1"),
             (9.0, "inject parse-timeout 6"),
-            (16.0, "say claw stale: expect CLAWLDKG/CLAWSTAT -999"),
-            (16.0, "inject claw-stale 6"),
+            (16.0, "say claw stale: CLAWLDKG/CLAWSTAT freeze, then -999 "
+                   "from 5 s on"),
+            (16.0, "inject claw-stale 7"),
             (23.0, "say UART7 error and CAN bus-off"),
             (23.0, "inject uart7-err 6"), (23.0, "can-busoff"),
             (30.0, "say transistor feedback mixed: expect PWRSTAT 9"),
             (30.0, "inject pwr-mixed 6"),
             (37.0, "clear all"),
+        ]),
+    "claw": (
+        "Griff Claw: detection, open/close, load, PD11, disarmed, stale, unplug", [
+            (0.0, "clear all"), (0.0, "claw none"), (0.0, "claw arm on"),
+            (0.0, "pd11 low"), (0.0, "payload off"), (0.0, "claw timeout 15"),
+            (0.0, "say no claw: no CLAWSTAT/CLAWLDKG at all, so GGC shows no "
+                  "claw"),
+            (0.0, "claw"),
+            (4.0, "claw load 12.4"), (4.0, "claw attach"), (4.0, "claw fit closed"),
+            (4.0, "say claw fitted, closed on 12.4 kg: the fields appear after "
+                  "the ~2 s CAN announce -- expect CLAWSTAT 0 (closed) and "
+                  "CLAWLDKG 12.4"),
+            (7.0, "claw"),
+            (10.0, "say open command, as 6220 p1=1: ACK ACCEPTED, GGC shows "
+                   "Moving, then Open when bit 8 flips after the travel time; "
+                   "the payload drops and CLAWLDKG falls to 0.0"),
+            (10.0, "payload on"), (11.0, "claw"), (14.5, "claw"),
+            (16.0, "say close command, 6220 p1=0: Moving, then Closed; still "
+                   "0.0 kg, because the payload was released"),
+            (16.0, "payload off"), (20.0, "claw"),
+            (21.0, "say a 7.5 kg payload goes in: GGC shows 07.5 kg"),
+            (21.0, "claw load 7.5"), (21.0, "claw attach"), (23.0, "claw"),
+            (24.0, "say PD11 goes high: the claw opens with no GGC command, and "
+                   "GFPLD stays 0 because B100 latches only 6220 into it"),
+            (24.0, "pd11 high"), (28.5, "claw"),
+            (29.0, "say PD11 low: it closes again, uncommanded"),
+            (29.0, "pd11 low"), (33.5, "claw"),
+            (34.0, "say claw disarmed at its own switch, then an open command: "
+                   "ACK ACCEPTED but bit 8 never flips -- GGC should raise "
+                   "'did not open' after 5 s"),
+            (34.0, "claw arm off"), (35.0, "payload on"), (41.0, "claw"),
+            (42.0, "say close latched again before re-arming, so nothing moves "
+                   "when the switch goes back to armed"),
+            (42.0, "payload off"), (42.0, "claw arm on"),
+            (44.0, "say claw status frames stop: the fields freeze, then read "
+                   "-999 from 5 s on -- GGC shows Unknown"),
+            (44.0, "inject claw-stale 9"), (47.0, "claw"), (50.0, "claw"),
+            (53.5, "say status frames resume"), (54.0, "claw"),
+            (56.0, "say claw unplugged: the fields freeze, read -999 from 5 s "
+                   "on, then stop once the payload timeout (shortened to 15 s "
+                   "here, 200 s on the board) expires"),
+            (56.0, "claw unplug"), (60.0, "claw"), (62.0, "claw"), (72.0, "claw"),
+            (72.0, "say fields stopped: GGC shows no claw; 'claw fit' plugs it "
+                   "back in"),
+            (72.0, "claw timeout default"),
         ]),
 }
 
@@ -1348,6 +1627,10 @@ class Console:
         self.enabled = enabled and sys.stdin is not None and not sys.stdin.closed
         self.scenario = None        # (name, steps, next index, start time)
         self.quit = False
+        self._pending = b""         # a partial line read from stdin
+        # what 'claw travel|timeout|announce default' goes back to
+        self.defaults = {attr: getattr(b100, attr) for attr in
+                         ("claw_travel_s", "payload_timeout_s", "claw_announce_s")}
 
     # ------------------------------------------------------------- input
 
@@ -1362,13 +1645,20 @@ class Console:
             return
         if not ready:
             return
-        line = sys.stdin.readline()
-        if line == "":
+        # Read the descriptor, not sys.stdin: readline() would pull every
+        # waiting line into Python's buffer and hand back only the first, and
+        # select() never reports the rest, so two lines piped together ran
+        # one now and the other whenever more input happened to arrive.
+        chunk = os.read(sys.stdin.fileno(), 4096)
+        if not chunk:
             self.enabled = False    # EOF: piped input is exhausted
-            return
-        for part in line.split(";"):
-            if part.strip():
-                self.execute(part.strip())
+            chunk = b"\n" if self._pending else b""
+        self._pending += chunk
+        *lines, self._pending = self._pending.split(b"\n")
+        for line in lines:
+            for part in line.decode("utf-8", "replace").split(";"):
+                if part.strip():
+                    self.execute(part.strip())
 
     def step(self):
         """Run any scenario steps that have come due."""
@@ -1403,9 +1693,21 @@ class Console:
                 b._set_transistors(on)
                 b.main = 1 if on else 0
                 self._ok(quiet, "main power %s" % ("ON" if on else "OFF"))
-            elif cmd in ("nav", "payload"):
-                setattr(b, cmd, 1 if self._onoff(args) else 0)
-                self._ok(quiet, "%s %s" % (cmd, args[0]))
+            elif cmd == "nav":
+                b.nav = 1 if self._onoff(args) else 0
+                self._ok(quiet, "nav %s" % args[0])
+            elif cmd == "payload":
+                b.command_payload(self._onoff(args))
+                self._ok(quiet, "payload %s (claw commanded %s)"
+                         % (args[0], "open" if b.claw_cmd else "closed"))
+            elif cmd == "pd11":
+                high = {"high": True, "low": False}.get(args[0].lower())
+                b.set_pd11(self._onoff(args) if high is None else high)
+                self._ok(quiet, "PD11 %s (claw commanded %s)"
+                         % ("high" if b.pd11 else "low",
+                            "open" if b.claw_cmd else "closed"))
+            elif cmd == "claw":
+                self._claw(args, quiet)
             elif cmd == "arm":
                 if args and args[0].lower() == "auto":
                     b.armed_forced = None
@@ -1481,6 +1783,51 @@ class Console:
                 self.log("  ! unknown command %r -- try 'help'" % line)
         except (IndexError, KeyError, ValueError) as err:
             self.log("  ! bad command %r (%s)" % (line, err))
+
+    def _claw(self, args, quiet):
+        b = self.b100
+        sub = args[0].lower() if args else "status"
+        if sub == "status":
+            self.log("  t=%6.1f  %s" % (b.t, b.claw_summary()))
+        elif sub == "fit":
+            is_open = bool(args[1:]) and args[1].lower() == "open"
+            if b.fit_claw(is_open):
+                self._ok(quiet, "claw fitted %s; detected in %gs"
+                         % ("open" if is_open else "closed", b.claw_announce_s))
+            else:
+                self._ok(quiet, "claw already fitted")
+        elif sub == "unplug":
+            b.unplug_claw()
+            self._ok(quiet, "claw unplugged; -999 in %gs, gone in %gs"
+                     % (STALE_S, b.payload_timeout_s))
+        elif sub == "none":
+            b.forget_claw()
+            self._ok(quiet, "no claw; B100 has forgotten it")
+        elif sub == "arm":
+            b.claw_armed = self._onoff(args[1:])
+            self._ok(quiet, "claw %s" % ("armed" if b.claw_armed else "DISARMED"))
+        elif sub in ("attach", "detach"):
+            b.claw_attached = sub == "attach"
+            self._ok(quiet, "payload %s%s"
+                     % ("attached" if b.claw_attached else "detached",
+                        " (carried once the jaws close)"
+                        if b.claw_attached and b.claw_open else ""))
+        elif sub == "load":
+            b.claw_load_kg = max(0.0, float(args[1]))
+            self._ok(quiet, "payload mass %.1f kg" % b.claw_load_kg)
+        elif sub in ("travel", "timeout", "announce"):
+            attr = {"travel": "claw_travel_s", "timeout": "payload_timeout_s",
+                    "announce": "claw_announce_s"}[sub]
+            value = (self.defaults[attr] if args[1].lower() == "default"
+                     else float(args[1]))
+            setattr(b, attr, value)
+            self._ok(quiet, "claw %s %gs" % (sub, value))
+        elif sub == "bits":
+            b.claw_status_bits = self._onoff(args[1:])
+            self._ok(quiet, "provisional status bits 9..12 %s"
+                     % ("published" if b.claw_status_bits else "held at 0"))
+        else:
+            self.log("  ! unknown claw command %r -- try 'help'" % sub)
 
     def _tunnel(self):
         """Hex-dump both payloads, so a wire capture can be checked by eye
@@ -1664,6 +2011,27 @@ def main():
                          "Reserve Low (<90) and Emergency Power (<30) states "
                          "quickly, since reserve drains in real time "
                          "(default: %(default)s)")
+    ap.add_argument("--claw", choices=("fitted", "none"), default="fitted",
+                    help="whether a Griff Claw is plugged in at boot; with none, "
+                         "B100 never sends CLAWSTAT/CLAWLDKG (default: %(default)s)")
+    ap.add_argument("--claw-load", type=float, default=CLAW_LOAD_KG,
+                    help="kg carried while the claw is closed on a payload "
+                         "(default: %(default)s)")
+    ap.add_argument("--claw-travel", type=float, default=CLAW_TRAVEL_S,
+                    help="seconds for the claw to open or close; the claw "
+                         "firmware cuts the motor after 16 x 200 ms "
+                         "(default: %(default)s)")
+    ap.add_argument("--claw-announce", type=float, default=CLAW_ANNOUNCE_S,
+                    help="seconds from fitting the claw to B100 detecting it "
+                         "(default: %(default)s)")
+    ap.add_argument("--payload-timeout", type=float, default=PAYLOAD_TIMEOUT_S,
+                    help="seconds without claw CAN traffic before B100 drops to "
+                         "'no payload' and stops the claw fields; 200 on the "
+                         "board, lower it to test unplugging (default: %(default)s)")
+    ap.add_argument("--claw-status-bits", action="store_true",
+                    help="also set CLAWSTAT bits 9..12 (command, power, armed, "
+                         "rx ok); their polarity is unconfirmed, so they are 0 "
+                         "by default")
     ap.add_argument("--faults", action="store_true",
                     help="sim mode: lose the generator once running")
     ap.add_argument("--fault-after", type=float, default=45.0,
@@ -1715,7 +2083,13 @@ def main():
     b100 = B100(faults=args.faults, fault_after=args.fault_after,
                 fault_duration=args.fault_duration,
                 hybrid=hybrid_on,
-                reserve_s=args.reserve)
+                reserve_s=args.reserve,
+                claw_fitted=args.claw == "fitted",
+                claw_load_kg=args.claw_load,
+                claw_travel_s=args.claw_travel,
+                claw_announce_s=args.claw_announce,
+                payload_timeout_s=args.payload_timeout,
+                claw_status_bits=args.claw_status_bits)
     b100.verbose = args.verbose_nval
     if args.power_on:
         b100.main = 1
@@ -1811,7 +2185,10 @@ def main():
             if not _publish_done and now >= due_claw:   # 5 Hz
                 due_claw = now + 0.2
                 for name in CLAW_5HZ:
-                    send(name, values[name])
+                    # only while B100 believes a claw is fitted; a forced
+                    # value is the operator's override and goes out anyway
+                    if b100.claw_publishing() or name in b100.forced:
+                        send(name, values[name])
             if not _publish_done and now >= due_1hz:    # 1 Hz
                 due_1hz = now + 1.0
                 for name in NORMAL_1HZ:
@@ -1855,10 +2232,13 @@ def main():
             due_log = now + 1.0
             pinned = ("  [pinned: %s]" % ",".join(sorted(b100.forced))
                       if b100.forced else "")
+            # what is on the wire: STAT/LDKG, or nothing at all without a claw
+            claw = ("%g/%.1fkg" % (values["CLAWSTAT"], values["CLAWLDKG"])
+                    if b100.claw_publishing() else "none")
             if b100.hybrid:
                 bridge, age_ms = b100.bridge()
                 print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d HYB=%d %-26s rpm=%5.0f "
-                      "rsv=%5.0fs fltT=%5.0fs claw=%6.1fkg brg=%d/%s "
+                      "rsv=%5.0fs fltT=%5.0fs claw=%-11s brg=%d/%s "
                       "cmds=%d%s"
                       % (now, values["PWRSTAT"], values["GFSTATE"],
                          values["HYBSTAT"],
@@ -1866,15 +2246,15 @@ def main():
                          + ("/" + RSN_NAMES.get(values["HYBREASON"], "?")
                             if values["HYBREASON"] else ""),
                          values["ENGRPM"], values["BATTRSV"],
-                         values["HYBFLTIME"], values["CLAWLDKG"],
+                         values["HYBFLTIME"], claw,
                          bridge,
                          "never" if age_ms == AGE_NEVER else "%dms" % age_ms,
                          values["GFCMDCNT"], pinned))
             else:
                 print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d nav=%d pld=%d "
-                      "claw=%6.1fkg cubeHB=%s cmds=%d%s"
+                      "claw=%-11s cubeHB=%s cmds=%d%s"
                       % (now, values["PWRSTAT"], values["GFSTATE"],
-                         values["GFNAV"], values["GFPLD"], values["CLAWLDKG"],
+                         values["GFNAV"], values["GFPLD"], claw,
                          "timeout" if values["CUBEHBTO"] else "ok",
                          values["GFCMDCNT"], pinned))
 
