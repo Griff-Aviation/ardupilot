@@ -359,13 +359,46 @@ Sniffed on SITL (Griff30), probe clock about 1 s ahead of the sim:
     50.16  CLAWSTAT=-999  CLAWLDKG=-999    54.28 back to 0.0
     62.10  CLAWSTAT=-999  CLAWLDKG=-999    72.01 last CLAW field
 
+## Nav lights
+
+Nav lights send **no confirmation**, and the sim models exactly that. From
+G135-B100-2022 v1.6.3 (`handle_command_navLigthsOnOff`, `b103.cpp`):
+
+- `MAV_CMD 6210` to 1/25 sets the state: `param1=1` on, `param1=0` off, and
+  anything else gets DENIED. ACCEPTED only means B100 latched the request.
+- B100 sets or clears outputs 5 and 6 on B103 board 1 (CAN `0xC1`) and sends
+  that **once**. It never repeats it and never reads anything back. B103's
+  status frames don't include its outputs.
+- The GCS sees only the latched command: `GFNAV` (verbose set) and the NAV digit
+  of `GFSTATE`. Neither says whether the lamps are lit.
+
+So if board 1 misses that one frame, the lamps stay as they were while `GFNAV`
+reads 1, and nothing on the link reveals it. A fresh command is the only fix.
+
+The sim tracks the real lamp state, which the GCS cannot see, and shows it on
+the console only. Nothing new goes on the wire.
+
+| Trigger | Effect |
+| --- | --- |
+| `nav on|off` | as if 6210 arrived; the lamps follow if board 1 hears the frame |
+| `nav` | print the command vs the actual lamps, flagging a mismatch |
+| `b103 offline|online` | board 1 off/on CAN; while offline, nav frames are lost |
+| `inject nav-frame-lost [s]` | lose nav frames for a while with board 1 still online |
+
+`status` and the `-v` log (Griff30 line: `lamps=`) show the actual lamps too.
+`scenario nav` walks through on, off, a lost frame while board 1 is offline, its
+return with the lamps still off, and the off/on that fixes it.
+
+A GGC lights indicator driven by `GFNAV` is showing the *request*, not the
+lights. Treat it that way in the UI.
+
 ## Scenarios
 
 `scenario <name>` plays a timeline with narration, for repeatable demos:
 
 `nominal`, `gen-loss`, `transient`, `latch`, `reserve-low`, `priority`,
 `invalid`, `freja-bridge`, `op-unavail`, `stale-link`, `all-states`,
-`b100-faults`, `claw`.
+`b100-faults`, `claw`, `nav`.
 
 `freja-bridge` walks the `TUNNEL` bridge state through 1 → 0 → 2 and then through
 the rejected-frame path, dumping the payloads at each step. `op-unavail` shows

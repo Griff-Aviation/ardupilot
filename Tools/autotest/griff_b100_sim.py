@@ -279,6 +279,15 @@ CLAW_POWER_BIT = 1 << 10    # actuator_power    (provisional)
 CLAW_ARMED_BIT = 1 << 11    # armed_state       (provisional)
 CLAW_RX_OK_BIT = 1 << 12    # rx_message_status (provisional)
 
+# ------------------------------------------------------------- nav lights
+# handle_command_navLigthsOnOff sets or clears B103 digital outputs 5 and 6 --
+# board 1 (CAN 0xC1), bits 5 and 6 -- and b103.cpp writeOutputs() sends that
+# output byte in ONE CAN frame, never repeated. B103's status frames carry no
+# output state and B100 publishes none, so nothing confirms the lamps: GFNAV and
+# the GFSTATE NAV digit are only the latched command. The lamp state below is
+# what the sim knows and the GCS cannot.
+NAV_LIGHT_BITS = (1 << 5) | (1 << 6)
+
 # Freja operator-telemetry plant. None of these are B100 fields either; they are
 # the quantities the 0x8002 payload carries, modelled plausibly so that a CU
 # decoder has something with the right shape and units to render.
@@ -616,6 +625,13 @@ class B100:
         self.claw_word = 0              # payload.status[0]
         self.claw_kgx10 = 0             # payload.status[1]
 
+        # nav lights: B100's idea of board 1's output byte, and what board 1
+        # actually drives. They part company when a frame is lost.
+        self.b103_board1_online = True
+        self.b103_out_cmd = 0           # g_b103_service.board_output(0)
+        self.b103_out_actual = 0        # the outputs board 1 really drives
+        self.nav_frames_lost = 0
+
     # -------------------------------------------------------------- injection
 
     @property
@@ -688,6 +704,8 @@ class B100:
             result = self._cmd_main_power(msg)
         elif cmd == CMD_NAV_LIGHTS:
             result = self._cmd_set_state(msg, "nav")
+            if result == mav1.MAV_RESULT_ACCEPTED:
+                self._write_nav_outputs()
         elif cmd == CMD_PAYLOAD:
             # ACCEPTED means B100 latched it, nothing more: the claw may be
             # absent, disarmed or mid-travel and never move
@@ -817,6 +835,41 @@ class B100:
         self._step_claw(dt)
         if self.hybrid:
             self._step_hybrid(dt)
+
+    # ------------------------------------------------------------ nav lights
+
+    def command_nav(self, on):
+        """6210 param1=1/0 as handle_command_navLigthsOnOff applies it."""
+        self.nav = 1 if on else 0
+        self._write_nav_outputs()
+
+    def _write_nav_outputs(self):
+        """Update the output byte and send it once. If board 1 is not there
+        to hear it, or the frame is lost, nobody finds out: there is no retry
+        and no feedback, and GFNAV already says the new state."""
+        if self.nav == 1:
+            self.b103_out_cmd |= NAV_LIGHT_BITS
+        else:
+            self.b103_out_cmd &= ~NAV_LIGHT_BITS
+        if self.b103_board1_online and not self.injected("nav-frame-lost"):
+            self.b103_out_actual = self.b103_out_cmd
+        else:
+            self.nav_frames_lost += 1
+
+    def nav_lights_on(self):
+        return (self.b103_out_actual & NAV_LIGHT_BITS) == NAV_LIGHT_BITS
+
+    def nav_summary(self):
+        lamps = "ON" if self.nav_lights_on() else "off"
+        cmd = {1: "ON", 0: "off"}.get(self.nav, "unknown")
+        mismatch = ((self.nav == 1) != self.nav_lights_on()
+                    and self.nav != -1)
+        return ("nav lights: cmd %s (GFNAV=%d) | lamps %s%s | B103 board 1 %s"
+                " | frames lost %d"
+                % (cmd, self.nav, lamps,
+                   "  <-- GCS cannot see this mismatch" if mismatch else "",
+                   "online" if self.b103_board1_online else "OFFLINE",
+                   self.nav_frames_lost))
 
     # ------------------------------------------------------------ Griff Claw
 
@@ -1342,6 +1395,7 @@ class B100:
                    self.reserve_s, int(self.armed),
                    "  latched" if self.gen_latched else "")
                 + "\n    " + self.claw_summary()
+                + "\n    " + self.nav_summary()
                 + self._bridge_summary())
 
     def _bridge_summary(self):
@@ -1390,6 +1444,8 @@ INJECTIONS = {
                             "itself) -> CLAWLDKG/CLAWSTAT freeze, then -999 "
                             "after 5 s"),
     "uart7-err":     (None, "UART7 error -> U7ERR 8, U7RXSTA 32"),
+    "nav-frame-lost": (None, "nav light CAN frames to B103 are lost -> 6210 "
+                             "ACCEPTED, GFNAV moves, the lamps do not"),
     "pwr-mixed":     (None, "battery transistor feedback mixed -> PWRSTAT 9"),
 }
 
@@ -1398,6 +1454,9 @@ HELP = """commands (one per line, or several separated by ';')
   status                    print the resolved state
   power on|off              as if Griff command 6200 param1=1/0 arrived
   nav|payload on|off        as if 6210 / 6220 arrived (6220: claw open/close)
+  nav                       print nav lights: latched command vs actual lamps
+  b103 online|offline       B103 board 1, which drives the nav lights; while
+                            offline a 6210 is ACCEPTED but the lamps never change
   pd11 high|low             the PD11 claw input; a change commands the claw,
                             last change wins, GFPLD does not follow it
   claw                      print the claw as the claw, B100 and the wire see it
@@ -1615,6 +1674,25 @@ SCENARIOS = {
                    "back in"),
             (72.0, "claw timeout default"),
         ]),
+    "nav": (
+        "nav lights: the GCS sees only the latched command, never the lamps", [
+            (0.0, "clear all"), (0.0, "b103 online"), (0.0, "nav off"),
+            (0.0, "say GFNAV (verbose set) and the GFSTATE NAV digit are all "
+                  "B100 reports; nothing confirms the lamps"),
+            (0.0, "nav"),
+            (3.0, "say nav on: lamps on, GFNAV 1, GFSTATE x1x"),
+            (3.0, "nav on"), (4.0, "nav"),
+            (7.0, "say nav off"), (7.0, "nav off"), (8.0, "nav"),
+            (11.0, "say B103 board 1 drops off CAN, then nav on: ACK ACCEPTED, "
+                   "GFNAV 1 -- and the lamps stay off, with nothing on the "
+                   "link to say so"),
+            (11.0, "b103 offline"), (12.0, "nav on"), (13.0, "nav"),
+            (16.0, "say board 1 is back, but B100 sent its one frame already "
+                   "and never repeats it: lamps still off"),
+            (16.0, "b103 online"), (17.0, "nav"),
+            (20.0, "say only a fresh command fixes it: nav off, nav on"),
+            (20.0, "nav off"), (21.0, "nav on"), (22.0, "nav"),
+        ]),
 }
 
 
@@ -1694,8 +1772,18 @@ class Console:
                 b.main = 1 if on else 0
                 self._ok(quiet, "main power %s" % ("ON" if on else "OFF"))
             elif cmd == "nav":
-                b.nav = 1 if self._onoff(args) else 0
-                self._ok(quiet, "nav %s" % args[0])
+                if not args or args[0].lower() == "status":
+                    self.log("  t=%6.1f  %s" % (b.t, b.nav_summary()))
+                    return
+                b.command_nav(self._onoff(args))
+                self._ok(quiet, "nav %s (lamps %s)"
+                         % (args[0], "ON" if b.nav_lights_on() else "off"))
+            elif cmd == "b103":
+                b.b103_board1_online = {"online": True, "offline": False}[
+                    args[0].lower()]
+                self._ok(quiet, "B103 board 1 %s"
+                         % ("online" if b.b103_board1_online
+                            else "OFFLINE: nav light frames are lost"))
             elif cmd == "payload":
                 b.command_payload(self._onoff(args))
                 self._ok(quiet, "payload %s (claw commanded %s)"
@@ -2251,10 +2339,12 @@ def main():
                          "never" if age_ms == AGE_NEVER else "%dms" % age_ms,
                          values["GFCMDCNT"], pinned))
             else:
-                print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d nav=%d pld=%d "
-                      "claw=%-11s cubeHB=%s cmds=%d%s"
+                print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d nav=%d lamps=%-3s "
+                      "pld=%d claw=%-11s cubeHB=%s cmds=%d%s"
                       % (now, values["PWRSTAT"], values["GFSTATE"],
-                         values["GFNAV"], values["GFPLD"], claw,
+                         values["GFNAV"],
+                         "ON" if b100.nav_lights_on() else "off",
+                         values["GFPLD"], claw,
                          "timeout" if values["CUBEHBTO"] else "ok",
                          values["GFCMDCNT"], pinned))
 
