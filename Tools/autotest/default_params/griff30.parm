@@ -6,24 +6,46 @@ FRAME_TYPE      1
 # SERIAL5 carries the B100 link, as UART7 does on the real aircraft.
 SERIAL5_PROTOCOL 2
 
-# Two 60 V packs in parallel on one bus.
-# SITL models a single battery and then fakes battery 2 as a flat 25% of
-# battery 1 at the ADC pins (SITL_State_common.cpp update_voltage_current), so
-# battery 2 needs pins 14/15 and 4x multipliers to read the same pack back.
-# AMP_PERVLT is halved from the 17.0 default on both so the simulated 50 A
-# full-throttle draw is shared between the packs instead of counted twice.
-# The 60 V itself comes from models/griff-60v.json, NOT from setting
-# SIM_BATT_VOLTAGE here: SITL scales motor thrust by (voltage / frame
-# maxVoltage), so raising the battery alone multiplies thrust and the aircraft
-# climbs away. The frame model moves maxVoltage with it and Frame::init then
-# defaults SIM_BATT_VOLTAGE to 60 on its own.
-BATT_MONITOR     4
-BATT_VOLT_PIN    13
-BATT_CURR_PIN    12
-BATT_VOLT_MULT   10.1
-BATT_AMP_PERVLT  8.5
-BATT2_MONITOR    4
-BATT2_VOLT_PIN   15
-BATT2_CURR_PIN   14
-BATT2_VOLT_MULT  40.4
-BATT2_AMP_PERVLT 34.0
+# Two 60 V packs, monitored the way the aircraft monitors them: through the
+# B100. The B100 simulator sends BATTERY_STATUS for each pack from 1/25 with
+# ids 1 and 2, and ArduPilot's MAVLink battery monitor (type 32) takes each
+# instance from exactly one (sysid, compid, id). The autopilot republishes them
+# as its own BATTERY_STATUS ids 0 and 1, and also forwards the B100's
+# originals, so a GCS on this link sees both, as on the aircraft.
+# SERIAL_NUM 1/2 is what the aircraft's tuning sets; on master firmware it plays
+# no part in matching.
+BATT_MONITOR     32
+BATT_MAV_SYS     1
+BATT_MAV_CMP     25
+BATT_MAV_ID      1
+BATT_SERIAL_NUM  1
+BATT2_MONITOR    32
+BATT2_MAV_SYS    1
+BATT2_MAV_CMP    25
+BATT2_MAV_ID     2
+BATT2_SERIAL_NUM 2
+# Failsafe settings as in the G30/G60 tuning files: no voltage thresholds,
+# report-only actions, and a capacity failsafe that cannot trip because the
+# MAVLink monitor never counts consumed mAh. The packs start at 80 % / 60 %
+# (56.4 V / 54.0 V), so nothing fires at boot or on arming; arming does wait
+# for both monitors to be healthy, i.e. for the B100 sim to be sending.
+BATT_CAPACITY    1000000
+BATT_LOW_MAH     20000
+BATT_LOW_TIMER   0
+BATT_LOW_VOLT    0
+BATT_CRT_VOLT    0
+BATT_FS_LOW_ACT  0
+BATT_FS_CRT_ACT  0
+BATT2_CAPACITY   1000000
+BATT2_LOW_MAH    30000
+BATT2_LOW_TIMER  10
+BATT2_LOW_VOLT   0
+BATT2_CRT_VOLT   0
+BATT2_FS_LOW_ACT 0
+BATT2_FS_CRT_ACT 0
+# The physics battery is separate and unchanged: SITL still flies on one 60 V
+# battery from models/griff-60v.json. That 60 V comes from the frame model,
+# NOT from SIM_BATT_VOLTAGE here: SITL scales motor thrust by
+# (voltage / frame maxVoltage), so raising the battery alone multiplies thrust
+# and the aircraft climbs away. The frame model moves maxVoltage with it and
+# Frame::init then defaults SIM_BATT_VOLTAGE to 60 on its own.

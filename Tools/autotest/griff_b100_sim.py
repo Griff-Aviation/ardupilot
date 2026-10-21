@@ -35,6 +35,10 @@ which means, faithfully:
     private MAVLink TUNNEL payloads every 200 ms -- 0x8001 HybridStatus (22 B)
     and 0x8002 Operator (29 B), broadcast to 0/0, unsigned big-endian, with
     B100's bridge state in byte 1 and the unavailable sentinels intact
+  * BATTERY_STATUS for the two propulsion packs every 500 ms, ids 1 and 2,
+    pack voltage in voltages[0] and zeros (not UINT16_MAX) in voltages[1..9],
+    charge_state always OK -- getBatteryStatus() and the batteryTimer loop in
+    GA_mavlink.cpp. The packs behind it are a plant model, not B100 behaviour.
 
 That TUNNEL pair is how the shipping board actually delivers hybrid data, so it
 is what this simulator publishes by default. The older NAMED_VALUE hybrid block
@@ -304,6 +308,31 @@ FUEL_BURN_PCT_S = 0.012     # per tank, per second, at cruise rpm
 FUEL_LOW_PCT = 15.0
 RESERVE_CRITICAL_S = 30.0
 
+# ------------------------------------------------------- propulsion packs
+# What B100 sends is GA_mavlink.cpp getBatteryStatus(), called for each of
+# Battery.hpp's numBatteries packs from the 500 ms batteryTimer loop and
+# encoded from 1/25 like everything else on UART7: id = index + 1, so the packs
+# are ids 1 and 2 -- not 0 and 1, which are the autopilot's own monitors.
+PACK_COUNT = 2                  # Battery.hpp numBatteries
+PACK_PUBLISH_HZ = 2.0           # batteryTimer(500)
+# The packs themselves are a plant model; none of this is B100 behaviour. Pack
+# voltage tops out at the 60 V that models/griff-60v.json gives the physics
+# battery, and follows a Li-ion rest-voltage curve (per cell, 4.20 V full)
+# scaled to it. Current follows the armed bit B100 already takes from the Cube
+# heartbeat: UART7 carries no throttle or load (the G60 tuning sets no MAV5_*
+# stream rates), so the packs cannot see how hard the aircraft is working.
+PACK_FULL_V = 60.0
+PACK_CELL_OCV = ((0.0, 3.00), (5.0, 3.30), (10.0, 3.45), (20.0, 3.55),
+                 (40.0, 3.65), (60.0, 3.78), (80.0, 3.95), (100.0, 4.20))
+PACK_R_OHM = 0.04               # sag under load, per pack
+PACK_IDLE_A = 1.2               # avionics only, disarmed
+# SITL's hover draw (Frame refCurrent, ~29.3 A at 60 V), shared by two packs
+PACK_FLY_A = 14.6
+PACK_SPOOL_TAU_S = 1.5
+PACK_CAPACITY_AH = 10.0
+PACK_SOC_DEFAULT = (80.0, 60.0) # visibly different, so a mix-up shows in a GCS
+PACK_TEMP_TAU_S = 300.0
+
 # --------------------------------------------------------------- field sets
 # Grouped by publish schedule, exactly as documented for the real board.
 
@@ -495,6 +524,63 @@ TUNNEL_PAYLOADS = ((TUNNEL_HYBRID_TYPE, TUNNEL_HYBRID_LEN, encode_hybrid_tunnel)
                    (TUNNEL_OPERATOR_TYPE, TUNNEL_OPERATOR_LEN, encode_operator_tunnel))
 
 
+class Pack:
+    """One propulsion pack, as B100's battery manager reads it off CAN."""
+
+    def __init__(self, soc_pct, capacity_ah=PACK_CAPACITY_AH):
+        self.soc_pct = soc_pct
+        self.capacity_ah = capacity_ah
+        self.current_a = PACK_IDLE_A
+        self.temp_c = AMBIENT_C
+
+    def rest_v(self):
+        """Open-circuit voltage at the present state of charge."""
+        soc = max(0.0, min(100.0, self.soc_pct))
+        for (s0, v0), (s1, v1) in zip(PACK_CELL_OCV, PACK_CELL_OCV[1:]):
+            if soc <= s1:
+                cell = v0 + (v1 - v0) * (soc - s0) / (s1 - s0)
+                break
+        return PACK_FULL_V * cell / PACK_CELL_OCV[-1][1]
+
+    def voltage(self):
+        return max(0.0, self.rest_v() - self.current_a * PACK_R_OHM)
+
+    def step(self, dt, load_a, flying):
+        self.current_a = max(0.0, lag(self.current_a, load_a, dt, PACK_SPOOL_TAU_S)
+                             + (random.uniform(-0.15, 0.15) if flying else 0.0))
+        used_pct = 100.0 * self.current_a * dt / 3600.0 / self.capacity_ah
+        self.soc_pct = max(0.0, self.soc_pct - used_pct)
+        self.temp_c = lag(self.temp_c, BATT_RUN_C if flying else AMBIENT_C,
+                          dt, PACK_TEMP_TAU_S)
+
+
+def battery_status_fields(index, pack):
+    """getBatteryStatus(index), field for field.
+
+    The board fills voltages[1..9] and voltages_ext with 0 rather than the
+    UINT16_MAX the MAVLink spec asks for, never sets time_remaining or a
+    consumption estimate, and always reports charge_state OK. temperature is
+    the BMS cellTemp passed straight through; it is sent here in cdegC, which
+    is what the field means, but the BMS's own unit is unconfirmed.
+    """
+    return dict(
+        id=index + 1,
+        battery_function=mav1.MAV_BATTERY_FUNCTION_PROPULSION,
+        type=mav1.MAV_BATTERY_TYPE_LION,
+        temperature=int(round(pack.temp_c * 100.0)),
+        voltages=[int(round(pack.voltage() * 1000.0))] + [0] * 9,
+        current_battery=int(pack.current_a * 100.0),
+        current_consumed=-1,
+        energy_consumed=-1,
+        battery_remaining=int(round(pack.soc_pct)),
+        time_remaining=0,
+        charge_state=mav1.MAV_BATTERY_CHARGE_STATE_OK,
+        voltages_ext=[0, 0, 0, 0],
+        mode=mav1.MAV_BATTERY_MODE_UNKNOWN,
+        fault_bitmask=0,
+    )
+
+
 class B100:
     """State of the simulated payload/power module."""
 
@@ -502,7 +588,8 @@ class B100:
                  hybrid=True, reserve_s=RESERVE_FULL_S, claw_fitted=True,
                  claw_load_kg=CLAW_LOAD_KG, claw_travel_s=CLAW_TRAVEL_S,
                  claw_announce_s=CLAW_ANNOUNCE_S,
-                 payload_timeout_s=PAYLOAD_TIMEOUT_S, claw_status_bits=False):
+                 payload_timeout_s=PAYLOAD_TIMEOUT_S, claw_status_bits=False,
+                 pack_soc=PACK_SOC_DEFAULT, pack_capacity_ah=PACK_CAPACITY_AH):
         self.t = 0.0
         self.faults = faults
         self.fault_after = fault_after
@@ -556,6 +643,10 @@ class B100:
         self.fuel1_pct = 100.0
         self.fuel2_pct = 100.0
         self.batt_c = AMBIENT_C
+
+        # the propulsion packs B100 reads on battery CAN and republishes as
+        # BATTERY_STATUS ids 1 and 2; on both airframes, hybrid or not
+        self.packs = [Pack(soc, pack_capacity_ah) for soc in pack_soc]
 
         # the Freja CAN cycle as Receiver tracks it: only an accepted cycle
         # refreshes the sample, and only a fresh sample makes the bridge valid
@@ -833,8 +924,25 @@ class B100:
                 self.uart7_test_next = self.t + self.uart7_test_interval_ms / 1000.0
 
         self._step_claw(dt)
+        self._step_packs(dt)
         if self.hybrid:
             self._step_hybrid(dt)
+
+    # ---------------------------------------------------- propulsion packs
+
+    def _step_packs(self, dt):
+        """Draw the packs down. Armed is the only load signal B100 has, and
+        the packs share it by rest voltage, the fuller pack carrying more."""
+        flying = self.armed
+        total_a = PACK_FLY_A * len(self.packs) if flying else PACK_IDLE_A * len(self.packs)
+        rest = [p.rest_v() for p in self.packs]
+        for pack, v in zip(self.packs, rest):
+            pack.step(dt, total_a * v / sum(rest), flying)
+
+    def packs_summary(self):
+        return "packs: " + "  ".join(
+            "id%d %.2fV %.1fA %.1f%%" % (i + 1, p.voltage(), p.current_a, p.soc_pct)
+            for i, p in enumerate(self.packs))
 
     # ------------------------------------------------------------ nav lights
 
@@ -1396,6 +1504,7 @@ class B100:
                    "  latched" if self.gen_latched else "")
                 + "\n    " + self.claw_summary()
                 + "\n    " + self.nav_summary()
+                + "\n    " + self.packs_summary()
                 + self._bridge_summary())
 
     def _bridge_summary(self):
@@ -1474,6 +1583,8 @@ HELP = """commands (one per line, or several separated by ';')
   arm on|off|auto          armed bit: GENERATOR_LOST only latches in flight
                             ('auto' follows the Cube heartbeat again)
   reserve <seconds>         set BATTRSV and hold it there
+  pack <1|2> <soc%>         set a propulsion pack's state of charge (BATTERY_STATUS
+                            id 1 or 2); voltage follows it
   hyb <0-10> [reason]       pin HYBSTAT (and HYBREASON)
   tunnel                    hex-dump the two TUNNEL payloads as they go out
   force <FIELD> <value>     pin any published field, e.g. force CLAWSTAT -999
@@ -1806,6 +1917,10 @@ class Console:
                 b.reserve_s = float(args[0])
                 b.reserve_hold = True
                 self._ok(quiet, "BATTRSV=%.0fs (held)" % b.reserve_s)
+            elif cmd == "pack":
+                pack = b.packs[int(args[0]) - 1]
+                pack.soc_pct = max(0.0, min(100.0, float(args[1])))
+                self._ok(quiet, b.packs_summary())
             elif cmd == "hyb":
                 b.forced["HYBSTAT"] = int(args[0])
                 if len(args) > 1:
@@ -2099,6 +2214,13 @@ def main():
                          "Reserve Low (<90) and Emergency Power (<30) states "
                          "quickly, since reserve drains in real time "
                          "(default: %(default)s)")
+    ap.add_argument("--pack-soc", type=float, nargs=PACK_COUNT,
+                    default=list(PACK_SOC_DEFAULT), metavar="PCT",
+                    help="starting state of charge of propulsion packs 1 and 2 "
+                         "(BATTERY_STATUS ids 1 and 2) (default: %(default)s)")
+    ap.add_argument("--pack-capacity", type=float, default=PACK_CAPACITY_AH,
+                    help="capacity of each propulsion pack in Ah; sets how fast "
+                         "SoC drains (default: %(default)s)")
     ap.add_argument("--claw", choices=("fitted", "none"), default="fitted",
                     help="whether a Griff Claw is plugged in at boot; with none, "
                          "B100 never sends CLAWSTAT/CLAWLDKG (default: %(default)s)")
@@ -2177,7 +2299,9 @@ def main():
                 claw_travel_s=args.claw_travel,
                 claw_announce_s=args.claw_announce,
                 payload_timeout_s=args.payload_timeout,
-                claw_status_bits=args.claw_status_bits)
+                claw_status_bits=args.claw_status_bits,
+                pack_soc=args.pack_soc,
+                pack_capacity_ah=args.pack_capacity)
     b100.verbose = args.verbose_nval
     if args.power_on:
         b100.main = 1
@@ -2211,7 +2335,7 @@ def main():
     prev = start
     boot_ms = 0
     due_1hz = due_can = due_ver = due_hyb = due_claw = due_hb = due_log = 0.0
-    due_tunnel = 0.0
+    due_tunnel = due_batt = 0.0
 
     while True:
         cycle_start = time.time()
@@ -2311,6 +2435,13 @@ def main():
             due_tunnel = now + 1.0 / args.tunnel_rate
             send_tunnel(b100.freja())
 
+        # batteryTimer: its own 500 ms timer, sent in every mode and never cut
+        # by --minimal, one message per pack
+        if now >= due_batt:
+            due_batt = now + 1.0 / PACK_PUBLISH_HZ
+            for i, pack in enumerate(b100.packs):
+                mav.mav.battery_status_send(**battery_status_fields(i, pack))
+
         if args.heartbeat and now >= due_hb:
             due_hb = now + 1.0
             mav.mav.heartbeat_send(mav1.MAV_TYPE_GENERIC, mav1.MAV_AUTOPILOT_INVALID,
@@ -2323,11 +2454,13 @@ def main():
             # what is on the wire: STAT/LDKG, or nothing at all without a claw
             claw = ("%g/%.1fkg" % (values["CLAWSTAT"], values["CLAWLDKG"])
                     if b100.claw_publishing() else "none")
+            packs = "/".join("%.1fV,%.0f%%" % (p.voltage(), p.soc_pct)
+                             for p in b100.packs)
             if b100.hybrid:
                 bridge, age_ms = b100.bridge()
                 print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d HYB=%d %-26s rpm=%5.0f "
                       "rsv=%5.0fs fltT=%5.0fs claw=%-11s brg=%d/%s "
-                      "cmds=%d%s"
+                      "packs=%s cmds=%d%s"
                       % (now, values["PWRSTAT"], values["GFSTATE"],
                          values["HYBSTAT"],
                          HYB_NAMES.get(values["HYBSTAT"], "?")
@@ -2337,16 +2470,16 @@ def main():
                          values["HYBFLTIME"], claw,
                          bridge,
                          "never" if age_ms == AGE_NEVER else "%dms" % age_ms,
-                         values["GFCMDCNT"], pinned))
+                         packs, values["GFCMDCNT"], pinned))
             else:
                 print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d nav=%d lamps=%-3s "
-                      "pld=%d claw=%-11s cubeHB=%s cmds=%d%s"
+                      "pld=%d claw=%-11s cubeHB=%s packs=%s cmds=%d%s"
                       % (now, values["PWRSTAT"], values["GFSTATE"],
                          values["GFNAV"],
                          "ON" if b100.nav_lights_on() else "off",
                          values["GFPLD"], claw,
                          "timeout" if values["CUBEHBTO"] else "ok",
-                         values["GFCMDCNT"], pinned))
+                         packs, values["GFCMDCNT"], pinned))
 
         time.sleep(max(0.0, tick - (time.time() - cycle_start)))
 

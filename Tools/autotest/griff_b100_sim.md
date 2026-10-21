@@ -71,8 +71,103 @@ behind `--hybrid-transport` for the GCS code that still reads it:
 
 ## Batteries
 
-Both Griff frames boot with two 60 V packs on one bus, from
-`default_params/griff*.parm` plus the frame model `models/griff-60v.json`.
+The Griff frames monitor their packs the way the aircraft does: through the
+B100. There are two separate battery models, and only one of them is what the
+autopilot and the GCS see.
+
+| | Where | What it does |
+| --- | --- | --- |
+| Physics battery | `models/griff-60v.json`, `SIM_BATT_*` | powers SITL's motors; one 60 V battery |
+| Monitored packs | this simulator | two propulsion packs, published as `BATTERY_STATUS` from 1/25 |
+
+### What the B100 sends
+
+From `GA_mavlink.cpp` `getBatteryStatus()` and the 500 ms `batteryTimer` loop,
+the sim sends one `BATTERY_STATUS` per pack every 500 ms (2 Hz each) from
+1/25, on the same SERIAL5 link as everything else:
+
+| Field | Value |
+| --- | --- |
+| `id` | pack index + 1, so **1 and 2** |
+| `voltages[0]` | pack voltage, mV |
+| `voltages[1..9]`, `voltages_ext` | **0**, not `UINT16_MAX` as the MAVLink spec asks |
+| `current_battery` | cA |
+| `battery_remaining` | SoC, % |
+| `temperature` | pack temperature, cdegC (the board passes the BMS `cellTemp` through; the BMS unit is unconfirmed) |
+| `current_consumed`, `energy_consumed` | -1 |
+| `time_remaining` | 0 |
+| `battery_function`, `type` | `PROPULSION`, `LION` |
+| `charge_state` | always `OK`, however low the pack |
+
+These go out on their own timer in every mode. `--minimal` doesn't stop them.
+
+### The packs (plant model, not B100 behaviour)
+
+- **SoC** starts at 80 % for pack 1 and 60 % for pack 2 (`--pack-soc 80 60`),
+  so a GCS that mixes the two up shows it at once. It drains by counting
+  current against `--pack-capacity` (10 Ah per pack by default).
+- **Voltage** follows a Li-ion rest-voltage curve scaled so that 100 % is the
+  physics battery's 60 V, minus 0.04 Ω of sag per pack. 80 % is about 56.4 V
+  and 60 % about 54.0 V.
+- **Current** follows the armed bit from the Cube heartbeat. It is 1.2 A per
+  pack disarmed, and it rises over about 1.5 s to SITL's hover draw split
+  between the packs (~14.6 A each) once armed. The fuller pack carries a
+  little more. UART7 carries no throttle or load, so the packs can't tell
+  hovering from climbing. `arm on|off` on the console overrides the bit.
+- **Temperature** rises from 15 °C toward 32 °C in flight, with a 5 min time
+  constant.
+
+`pack <1|2> <soc%>` on the console sets a pack's charge, and `status` and `-v`
+show both packs. Hovering for 30 s takes each pack down by about 1.2 %.
+
+### What the autopilot does with them
+
+`default_params/griff*.parm` sets `BATT_MONITOR 32` / `BATT2_MONITOR 32`, the
+MAVLink battery monitor. Each instance accepts exactly one source:
+
+| | `MAV_SYS` | `MAV_CMP` | `MAV_ID` | `SERIAL_NUM` |
+| --- | --- | --- | --- | --- |
+| `BATT_` | 1 | 25 | 1 | 1 |
+| `BATT2_` | 1 | 25 | 2 | 2 |
+
+`SERIAL_NUM` is what the aircraft's tuning sets. On master firmware it has no
+effect on matching, and `BATTn_MAV_*` left at -1 accepts nothing.
+
+The autopilot republishes the packs as its own `BATTERY_STATUS` **ids 0 and 1**
+from 1/1, and it also forwards the B100's originals to every GCS link. A GCS
+therefore sees four sources, exactly as on the aircraft:
+
+| sysid/compid | id | Carries |
+| --- | --- | --- |
+| 1/1 | 0 | pack 1 |
+| 1/1 | 1 | pack 2 |
+| 1/25 | 1 | pack 1 |
+| 1/25 | 2 | pack 2 |
+
+A GCS that keys batteries on `id` alone gets battery 1 from two packs, 2 Hz
+each, alternating, plus a phantom battery 2. This is the GGC flip. To watch it,
+run the sniffer on a spare MAVProxy output (see below) in battery mode:
+
+    python3 Tools/autotest/griff_mav_sniff.py --batteries --window 30 --trace
+
+Sniffed on SITL (Griff30, hovering):
+
+     t(s)  sys/comp  id   voltage   current   SoC
+    15.09   1/25     1    55.70 V   14.94 A   79%   <- id 1 = pack 1
+    15.09   1/25     2    53.36 V   13.63 A   59%
+    15.26   1/1      0    55.70 V   14.94 A   79%
+    15.51   1/1      1    53.36 V   13.63 A   59%   <- id 1 = pack 2
+    15.62   1/25     1    55.70 V   15.02 A   79%   <- id 1 = pack 1
+
+The failsafe settings match the G30/G60 tuning files: `LOW_VOLT`/`CRT_VOLT` 0,
+`FS_LOW_ACT`/`FS_CRT_ACT` 0, `CAPACITY 1000000`, `LOW_MAH` 20000/30000.
+Nothing trips at boot. There are no voltage thresholds, and the MAVLink monitor
+never counts consumed mAh, so `LOW_MAH` cannot be reached. Arming does wait
+for both monitors to be healthy, which means the B100 sim has to be sending. If
+it stops, each monitor goes unhealthy after 5 s and, when armed, the autopilot
+reports `Battery n is missing` (report only).
+
+### The physics battery
 
 The 60 V has to come from the **frame model**, not from `SIM_BATT_VOLTAGE`.
 SITL scales motor thrust by `voltage / maxVoltage` (`SIM_Motor.cpp`
@@ -82,25 +177,20 @@ velocity: the aircraft ignores its takeoff target and climbs away at an
 accelerating rate, past 5 km and still going. `griff-60v.json` moves
 `maxVoltage` and `refVoltage` to 60 so the ratio stays 1.0, and `Frame::init`
 then defaults `SIM_BATT_VOLTAGE` to 60 by itself. Nothing else is overridden,
-so the dynamics are the stock X quad and hover draw is unchanged at ~29 A --
-now at 60 V rather than 12.09 V.
+so the dynamics are the stock X quad and hover draw is ~29 A at 60 V.
 
-SITL has one battery model and derives battery 2 from it as a flat 25% at the
-ADC pins, so battery 2 is given pins 14/15 and 4x multipliers
-(`BATT2_VOLT_MULT 40.4`, `BATT2_AMP_PERVLT 34.0`) to read the same pack back.
-`BATT_AMP_PERVLT` is halved to 8.5 so the hover draw is split between the packs
-rather than counted twice: each reports ~14.6 A and `BATTERY_STATUS` 0 and 1
-both show 60.0 V.
-
-Raising `SIM_BATT_VOLTAGE` by hand re-introduces the runaway, because the frame
+Raising `SIM_BATT_VOLTAGE` by hand brings back the runaway, because the frame
 model's `maxVoltage` does not follow it. To fly a different pack voltage, edit
-`models/griff-60v.json` and keep the two fields equal. `SIM_BATT_CAP_AH` and
-`BATT_CAPACITY` are left at their stock values; set them to the real pack size
-if a percentage remaining or a capacity failsafe matters.
+`models/griff-60v.json` and keep the two fields equal.
 
-These are the autopilot's own monitors. The pack voltages the B100 simulator
-publishes in `TUNNEL` 0x8002 (`bat12_v`, `bat34_v`) are Freja's measurements on
-its own scale (45.0-54.6 V) and are not connected to the SITL batteries.
+The physics battery and the monitored packs are not coupled. The packs don't
+see the motors' actual draw, and the physics battery doesn't drain with the
+packs' SoC.
+
+On Griff-Hybrid, the pack voltages in `TUNNEL` 0x8002 (`bat12_v`, `bat34_v`) are
+Freja's own measurements of its battery pairs, from the reserve model on its
+45.0-54.6 V scale. They are not the B100's two packs above. How Freja's pairs
+map onto those packs is not established, so the sim keeps them apart.
 
 ## Debugging ACKs when GGC says nothing came back
 

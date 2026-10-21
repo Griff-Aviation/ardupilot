@@ -20,9 +20,16 @@ Run it beside GGC on a spare MAVProxy output:
     python3 Tools/autotest/griff_mav_sniff.py --connect udpin:127.0.0.1:14551
 
 or straight onto a SITL serial port (--connect tcp:127.0.0.1:5762).
+
+--batteries watches BATTERY_STATUS instead. It shows every source keyed on
+(sysid, compid, id), which is the key GGC does NOT use, and reports any id
+that more than one component publishes:
+
+    python3 Tools/autotest/griff_mav_sniff.py --batteries --window 30
 """
 
 import argparse
+import collections
 import os
 import time
 
@@ -46,6 +53,51 @@ def describe(cmd):
     return "%d %s" % (cmd, NAMES.get(cmd, ""))
 
 
+def sniff_batteries(mav, window, trace):
+    """Tabulate BATTERY_STATUS per (sysid, compid, id) every `window` seconds."""
+    print("BATTERY_STATUS per (sysid, compid, id), every %.0f s\n" % window)
+    stats = collections.OrderedDict()
+    start = last = time.time()
+    while True:
+        msg = mav.recv_match(type="BATTERY_STATUS", blocking=True, timeout=0.2)
+        now = time.time()
+        if msg is not None:
+            key = (msg.get_srcSystem(), msg.get_srcComponent(), msg.id)
+            volts = msg.voltages[0] / 1000.0
+            amps = msg.current_battery / 100.0
+            s = stats.setdefault(key, {"n": 0, "v": [], "a": [], "soc": []})
+            s["n"] += 1
+            s["v"].append(volts)
+            s["a"].append(amps)
+            s["soc"].append(msg.battery_remaining)
+            if trace:
+                print("  %7.2f  %d/%-3d id %d  %6.2f V  %6.2f A  %3d%%"
+                      % (now - start, key[0], key[1], key[2], volts, amps,
+                         msg.battery_remaining))
+        if now - last < window:
+            continue
+        span = now - last
+        last = now
+        print("%-6s %-6s %-3s %5s %5s  %-15s  %-15s  %s"
+              % ("sysid", "compid", "id", "count", "Hz", "voltage V",
+                 "current A", "SoC %"))
+        for (sysid, compid, bid), s in sorted(stats.items()):
+            print("%-6d %-6d %-3d %5d %5.2f  %6.2f..%-6.2f  %6.2f..%-6.2f  %d..%d"
+                  % (sysid, compid, bid, s["n"], s["n"] / span,
+                     min(s["v"]), max(s["v"]), min(s["a"]), max(s["a"]),
+                     min(s["soc"]), max(s["soc"])))
+        by_id = collections.defaultdict(set)
+        for sysid, compid, bid in stats:
+            by_id[bid].add((sysid, compid))
+        for bid, sources in sorted(by_id.items()):
+            if len(sources) > 1:
+                print("  id %d comes from %s: a GCS keyed on id alone mixes "
+                      "them" % (bid, " and ".join("%d/%d" % src
+                                                   for src in sorted(sources))))
+        print()
+        stats.clear()
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -56,9 +108,19 @@ def main():
                          "GGC's own ack timeout is 1.2 s (default: %(default)s)")
     ap.add_argument("--all-commands", action="store_true",
                     help="also report commands outside the Griff range")
+    ap.add_argument("--batteries", action="store_true",
+                    help="tabulate BATTERY_STATUS by source instead of "
+                         "watching commands")
+    ap.add_argument("--window", type=float, default=30.0,
+                    help="--batteries: seconds per table (default: %(default)s)")
+    ap.add_argument("--trace", action="store_true",
+                    help="--batteries: also print every message as it arrives")
     args = ap.parse_args()
 
     mav = mavutil.mavlink_connection(args.connect)
+    if args.batteries:
+        sniff_batteries(mav, args.window, args.trace)
+        return
     print("sniffing %s -- Griff commands %d..%d, B100 is component %d\n"
           % (args.connect, GRIFF_MIN, GRIFF_MAX, B100_COMPID))
 
