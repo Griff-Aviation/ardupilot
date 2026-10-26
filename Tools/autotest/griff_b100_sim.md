@@ -35,7 +35,9 @@ To drive it by hand instead, put it behind the autopilot yourself:
 The autopilot learns a route to sysid 1 / compid 25 from the sim's first packet,
 then forwards Griff commands out to it and relays its NAMED_VALUE telemetry back
 to every GCS. Verified end to end: `6200 param1=1` aimed at 1/25 comes back
-`MAV_RESULT_ACCEPTED` from 1/25, and 41 B100 fields reach a GCS on 5760.
+`MAV_RESULT_ACCEPTED` from 1/25, and the B100 fields reach a GCS on 5760. In
+normal mode that is only a handful; see
+[B100 NAMED_VALUE fields](#b100-named_value-fields-shipping-firmware).
 
 The GCS must address **1/25**. Aim a Griff command at the autopilot's own
 component and the autopilot answers it instead:
@@ -54,7 +56,7 @@ Three sources of truth, and they are not the same maturity:
 
 | Family | Spec | Status |
 | --- | --- | --- |
-| B100 payload/power board | `G135-B100-2022/docs/MavlinkNamedValueFloatFields.md` | shipping firmware |
+| B100 payload/power board | `G135-B100-2022/docs/MavlinkNamedValueFloatFields.md`, branch `nval-slimming` | shipping firmware |
 | Freja hybrid over `TUNNEL` | `G135-B100-2022/docs/FREJA_MAVLINK_TUNNEL_V1.md` | shipping firmware |
 | Hybrid / EMU state machine | `Griff_Hybrid_Telemetry_Draft/GRIFF-HYB-{ICD,SM,VER}-001` | Draft 0.1 |
 
@@ -320,19 +322,131 @@ The reason codes below are what the NAMED_VALUE block reports.
 | 6 | MAVLINK_STATUS_STALE | `inject mav-stale` (receiver-side; publication simply stops) |
 | 7 | SOURCE_ID_INVALID | `inject src-invalid` |
 
-## B100 coded values (shipping firmware)
+## B100 NAMED_VALUE fields (shipping firmware)
+
+The sim follows G135-B100-2022 branch `nval-slimming` (v1.6.3 plus 0257a52 and
+d42e386), which cut normal mode down to the essentials:
+
+| Mode | Fields |
+| --- | --- |
+| Normal | `GFSTATUS`, `PWRSTAT` at 1 Hz; `BATSER` on change (checked at 1 Hz) and at least every 60 s; `CANBO` every 10 s; `CLAWLDKG`/`CLAWSTAT` at 5 Hz while a claw is fitted |
+| Verbose (`6250 param1=1`) | all of the above, plus `HBPKTCNT` `CUBEHBCN` `HBID` `HBAUTO`, the `U7*`/`MV*` UART7 and parser block, `CMDLGCNT` `CMDLGID` `CMDLGTGT` `PDINSTAT`, `GFCMDP1` `GFCMDTGT` `GFCMDSYS` `GFCMDCMP` `GFCMDSEQ` `GFCMDCNT` `GFMAIN` `GFNAV` `GFPLD` `GFGIMBAL` `GFRESET` `GFCMDAGE` at 1 Hz, the rest of the CAN block every 10 s, and `GXVER` on the 60 s tick |
+
+`CUBEHBTO`, `GFCMDID`, `GFCMDRES` and `GFSTATE` are no longer sent at all,
+verbose included. `GFSTATUS` carries what the first, second and fourth said, and
+a command's result is only in its `COMMAND_ACK`. `GFCMDCNT` and `PDINSTAT` moved
+to verbose and keep counting while it is off. Turning verbose on does not bring
+`GXVER` forward: it goes out on the next 60 s tick of a timer that never stops.
+
+The board's verbose set also has a precharge block (`PCHSTAT`, `AIRFRAME`,
+`MCONEXP`, `MCONCNT`, `MCONMASK`, `PCHSM`, `PCHSTEP`, `PCHCMD`, `PCHFAIL`). The sim
+does not model the B103 or the state-machine counters behind it, so it does not
+send that block.
+
+### GFSTATUS
+
+`GFSTATUS = H*1000000 + CCCC*100 + QQ`, with `QQ = 9*MAIN + 3*NAV + PLD`.
+
+| Part | Meaning | Trigger |
+| --- | --- | --- |
+| `H` | 1 Cube heartbeat fresh, 2 none for 5 s. Until the first heartbeat the 5 s are counted from boot, so a standalone sim reads 2 after 5 s | `inject cube-loss` |
+| `CCCC` | last Griff command id, 0 before the first; any command in 6200..6251, denied, unsupported or aimed at the wrong target included | send any 62xx |
+| `QQ` | Main, NAV and payload trits: 0 OFF, 1 ON, 2 unknown | `power`/`nav`/`payload on|off` |
+
+`1000026` at boot; `1620017` after `6200 param1=1`; `1622010` once `6210 0` and
+`6220 1` follow it (the firmware doc's example). Decode with `GFSTATUS // 1000000`,
+`GFSTATUS // 100 % 10000` and `GFSTATUS % 100`.
+
+### PWRSTAT
+
+`PWRSTAT = 100*M + 10*B1 + B2`. `M` counts controllers whose last voltage frame
+is under 2000 ms old and reads strictly above 20.00 V. Each battery digit is that
+pack's transistor feedback from its 0x021 status frame:
+
+| Digit | Meaning |
+| --- | --- |
+| 0 | no fresh usable status, and the last valid transistor status was not ON |
+| 1 | fresh, transistors OFF (`0x10`) |
+| 2 | last valid status was ON (`0x23`) but is at least 2000 ms old |
+| 4 | fresh, transistors ON |
+| 9 | fresh, but an unknown transistor combination, or battery traffic without a usable 0x021 |
+
+What the sim models behind it:
+
+- **Packs.** Both broadcast their status every 100 ms whether or not main power
+  is on, because B100's StayAlive and `broadcastOn` keep them awake. They read
+  `0x10` until told to switch on.
+- **Controllers.** Four SiliXcon FALCONs, as on a G30. Both sim frames are quads,
+  so the hybrid uses four too. Each reports the DC-link voltage. The sim assumes
+  they run off that link, so they are silent below 10 V.
+- **DC link.** On Griff30 it is charged through the B103 precharge, then held by
+  the packs. It follows the packs' mean voltage, with an assumed 1 s time
+  constant both ways. On the hybrid it is Freja's bus.
+- **Power-up (Griff30).** `BatteryManager::StateMachine()` takes a 6200 request
+  only when it is idle, so the latest request wins. A power-off sent during the
+  precharge waits until the packs have switched on and the machine has settled.
+  The steps:
+
+  | After `6200 param1=1` | Board state | `PWRSTAT` |
+  | --- | --- | --- |
+  | 0 s | states 1-5: broadcast on, packs heard, checks | `11` |
+  | ~0.4 s | state 10: B103 precharge command, link starts charging | |
+  | ~1 s | controllers report > 20 V | `411` |
+  | ~10.4 s | state 12: `prechargeDone()` (all controllers online), packs told to switch on | `444` |
+  | ~13.4 s | idle again, ready for the next request | |
+
+  `6200 param1=0` switches the packs off at once: `444` → `411` → `11` within
+  about 1 s as the link bleeds down. If a controller is missing at the precharge
+  check, the board takes its power-off path and the packs never switch:
+  `inject mc-dropout`, then `power on`, reads `311` and then `11`.
+- **Hybrid.** `batteryhandler()` empties B100's battery records on every pass
+  once Freja is installed. So the hybrid's battery digits are always 0 and its
+  `BATSER` is 0. `M` follows Freja's bus: `0` at rest, `400` about 3 s after
+  power-on. The same empty records would make the board's hybrid
+  `BATTERY_STATUS` all zeros, but the sim still publishes that from its pack
+  model.
+
+Not modelled: the checks in states 2-5 always pass, and a power-off while armed
+is not refused (the board refuses it in state 99, and `hybridhandler` does the
+same). The default packs, 80 % and 60 %, are 2.4 V apart. The board's 1.00 V
+`maxVoltageDiff` check would refuse to power them on.
+
+| Trigger | `PWRSTAT` on Griff30, from `444` |
+| --- | --- |
+| `inject bat-stale` | both packs stop sending 0x021 while 0x020 still arrives: `422` after 2 s (the firmware doc's example). With main power off it reads `99` instead |
+| `inject bat-fault` | pack 2 reports `0x21`, neither ON nor OFF: `449` |
+| `inject mc-dropout` | controller 4 stops reporting: `344` after 2 s |
+| `power off` | `411`, then `11` |
+
+`power` with no argument prints the digits, the power-up phase and the link
+voltage.
+
+### BATSER
+
+`BATSER = ((serial1 & 0x0FFF) << 12) | (serial2 & 0x0FFF)`, so `1030`/`1031`
+give `4219911`. Nothing in either repo gives a real pack serial. The sim uses the
+firmware doc's own example, `--pack-serial 1030 1031`, so the value can be
+checked against the doc. B100 reads serials at boot and then every 5 s
+(`PollConnectedTime`). `pack <1|2> serial <n>` swaps in a different pack, and
+`BATSER` goes out on the next 1 Hz check after B100 reads it. An unknown serial
+is 0. Serials whose low 12 bits are equal collide, by design.
+
+### Other coded values
 
 | Field | Codes | Trigger |
 | --- | --- | --- |
-| `GFCMDRES` | 0 accepted, 2 denied, 3 unsupported, -1 wrong target | send 6200 `param1=2` (denied), 6241 (unsupported), or aim a 62xx at another compid |
-| `GFSTATE` | `100*MAIN + 10*NAV + PLD`, 9 unknown | `power`/`nav`/`payload on|off` |
-| `PWRSTAT` | 1 both ON, 0 both OFF, 9 mixed/stale | `inject pwr-mixed` |
-| `CUBEHBTO` | 1 = no Cube heartbeat for 5 s | `inject cube-loss` |
-| `MVPARSETO` | 1 = bytes arriving, nothing parsing | `inject parse-timeout` |
+| `MVPARSETO` (verbose) | 1 = bytes arriving, nothing parsing | `inject parse-timeout` |
 | `CLAWLDKG`/`CLAWSTAT` | see [Griff Claw](#griff-claw) | `claw ...`, `pd11 ...`, `inject claw-stale` |
-| `PDINSTAT` | `10*PD11 + PD12`, the physical pins | `pd11 high|low` |
-| `U7ERR`/`U7RXSTA` | HAL error / 32 READY, 34 BUSY_RX | `inject uart7-err` |
-| `CANBO`/`CANEV`/`CANLEC` | bus-off and last-error counters | `can-busoff` |
+| `PDINSTAT` (verbose) | `10*PD11 + PD12`, the physical pins | `pd11 high|low` |
+| `U7ERR`/`U7RXSTA` (verbose) | HAL error / 32 READY, 34 BUSY_RX | `inject uart7-err` |
+| `CANBO`, `CANEV`/`CANLEC` (verbose) | bus-off and last-error counters | `can-busoff` |
+
+`GXVER` (verbose) is `1060300`, for v1.6.3+0.
+
+The sim does not publish `ESC_TELEMETRY_*`. So the other nval-slimming change,
+d42e386, has no counterpart here: it normalises SiliXcon motor and controller
+temperatures to °C and moves `ESC_TELEMETRY_9_TO_12`/`13_TO_16` from 1 Hz to
+2 Hz.
 
 Any published field can also be pinned outright with `force <FIELD> <value>`, and
 `clear all` returns everything to the plant.
@@ -400,11 +514,11 @@ every 100 ms. The claw keeps its actual position separately:
 
 **PD11** (`pd11 high|low`) is a level input that also commands the claw. Only a
 change counts, and the last change wins against 6220, so it moves the claw with
-no GGC command. `PDINSTAT` shows the pin (`10` = PD11 high). PD11 does **not**
-change `GFPLD`/`GFSTATE`: B100 writes those only from 6220, so after a PD11 open
-they still show the last 6220 command.
+no GGC command. `PDINSTAT` (verbose set) shows the pin (`10` = PD11 high). PD11
+does **not** change `GFPLD` or the payload trit of `GFSTATUS`: B100 writes those
+only from 6220, so after a PD11 open they still show the last 6220 command.
 
-`GFPLD`/`GFSTATE` follow the latched command, never the position.
+`GFPLD` and the payload trit follow the latched command, never the position.
 
 ### Load
 
@@ -432,22 +546,27 @@ end:
 | 10 | open command | `256` at ~13.4 s, load falls to `0.0` |
 | 16 | close command | `0` at ~19.4 s, load stays `0.0` |
 | 21 | 7.5 kg payload attached | `CLAWLDKG 7.5` |
-| 24 | PD11 high (uncommanded open) | `PDINSTAT 10`, `256` at ~27.4 s, `GFPLD` stays 0 |
+| 24 | PD11 high (uncommanded open) | `PDINSTAT 10` (verbose), `256` at ~27.4 s, `GFPLD` stays 0 |
 | 29 | PD11 low (uncommanded close) | `0` at ~32.4 s |
 | 34-35 | disarmed, then open command | bit 8 never flips; GGC should say "did not open" after 5 s |
 | 44 | `claw-stale` for 9 s | `-999` from ~49 s to 53 s |
 | 56 | unplugged | `-999` from ~61 s, fields stop at ~71 s |
 
-Sniffed on SITL (Griff30), probe clock about 1 s ahead of the sim:
+Sniffed straight off the sim (Griff30, `--verbose-nval` so that `PDINSTAT`
+shows), with a stand-in Cube sending heartbeats. ArduPilot only routes these
+fields, so SITL would add latency and nothing else:
 
-     7.26  CLAWLDKG=12.4  CLAWSTAT=0.0 (bit8=0 CLOSED)
-    14.49  CLAWSTAT=256.0 (bit8=1 OPEN)    16.13 CLAWLDKG=0.0
-    20.67  CLAWSTAT=0.0   (bit8=0 CLOSED)
-    25.85  PDINSTAT=10    28.53 CLAWSTAT=256.0 (GFSTATE stays 990)
-    31.00  PDINSTAT=0     33.48 CLAWSTAT=0.0
-    36.15  GFSTATE=991    (no CLAWSTAT change: disarmed)
-    50.16  CLAWSTAT=-999  CLAWLDKG=-999    54.28 back to 0.0
-    62.10  CLAWSTAT=-999  CLAWLDKG=-999    72.01 last CLAW field
+     6.17  CLAWLDKG=12.4  CLAWSTAT=0.0 (bit8=0 CLOSED)
+    13.61  CLAWSTAT=256.0 (bit8=1 OPEN)    15.25 CLAWLDKG=0.0
+    19.59  CLAWSTAT=0.0   (bit8=0 CLOSED)
+    24.74  PDINSTAT=10    27.63 CLAWSTAT=256.0 (GFSTATUS stays 1000024)
+    29.90  PDINSTAT=0     32.59 CLAWSTAT=0.0
+    35.08  GFSTATUS=1000025 (no CLAWSTAT change: disarmed)
+    49.10  CLAWSTAT=-999  CLAWLDKG=-999    53.24 back to 0.0
+    61.08  CLAWSTAT=-999  CLAWLDKG=-999    70.99 last CLAW field
+
+`GFSTATUS` keeps a `CCCC` of 0 throughout, because the scenario's `payload`
+lines are console commands, not a 6220 over MAVLink.
 
 ## Nav lights
 
@@ -459,8 +578,8 @@ G135-B100-2022 v1.6.3 (`handle_command_navLigthsOnOff`, `b103.cpp`):
 - B100 sets or clears outputs 5 and 6 on B103 board 1 (CAN `0xC1`) and sends
   that **once**. It never repeats it and never reads anything back. B103's
   status frames don't include its outputs.
-- The GCS sees only the latched command: `GFNAV` (verbose set) and the NAV digit
-  of `GFSTATE`. Neither says whether the lamps are lit.
+- The GCS sees only the latched command: `GFNAV` (verbose set) and the NAV trit
+  of `GFSTATUS`. Neither says whether the lamps are lit.
 
 So if board 1 misses that one frame, the lamps stay as they were while `GFNAV`
 reads 1, and nothing on the link reveals it. A fresh command is the only fix.
@@ -492,7 +611,8 @@ lights. Treat it that way in the UI.
 
 `freja-bridge` walks the `TUNNEL` bridge state through 1 → 0 → 2 and then through
 the rejected-frame path, dumping the payloads at each step. `op-unavail` shows
-fields going unavailable rather than reading zero.
+fields going unavailable rather than reading zero. `b100-faults` ends by taking
+each `PWRSTAT` digit away in turn: `422`, `449`, then `344` on Griff30.
 
 They are scriptable too — stdin is read line by line:
 

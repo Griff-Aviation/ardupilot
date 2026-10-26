@@ -6,27 +6,42 @@ nor the firmware. SITL flies the airframe; this plays the part of the B100
 bridge board that SITL has no model of, so GriffGroundControl sees a vehicle
 that behaves like a real hybrid Griff.
 
-Behaviour is taken from the real firmware (G135-B100-2022):
+Behaviour is taken from the real firmware (G135-B100-2022, branch nval-slimming:
+v1.6.3 plus 0257a52 and d42e386):
   Project_files/GA_mavlink.cpp                -- command dispatch and ACK rules
+  Project_files/griff/services/nval_status_encoding.hpp -- GFSTATUS, PWRSTAT
+                                                 and BATSER packing
+  Project_files/battery.cpp                   -- battery power-up state machine
   Project_files/griff/services/freja_*.{cpp,hpp} -- Freja CAN -> TUNNEL bridge
   docs/MavlinkNamedValueFloatFields.md        -- field catalog, rates, packing
   docs/GriffControlsCommandDebugAndAck.md     -- debug/ACK contract
   docs/FREJA_MAVLINK_TUNNEL_V1.md             -- TUNNEL payload wire format
 
 which means, faithfully:
-  * NAMED_VALUE telemetry from sysid 1 / compid 25, normal set at 1 Hz, claw at
-    5 Hz, CAN diagnostics every 10 s, version every 60 s
-  * the verbose field set stays silent until Griff command 6250 param1=1
+  * NAMED_VALUE telemetry from sysid 1 / compid 25. Normal mode is only
+    GFSTATUS and PWRSTAT at 1 Hz, BATSER on change (checked at 1 Hz) and at
+    least every 60 s, CANBO every 10 s and the claw pair at 5 Hz
+  * everything else -- heartbeat, UART7 and parser diagnostics, the command
+    debug block including GFCMDCNT, PDINSTAT, the rest of the CAN block and
+    GXVER -- stays silent until Griff command 6250 param1=1
   * Griff commands are the range 6200..6251; 6200/6210/6220 are explicit
     set-state on param1, NOT toggles, and DENY any other param1
   * COMMAND_ACK is sent only for commands in the Griff range -- anything else
-    aimed at compid 25 is answered with silence
+    aimed at compid 25 is answered with silence. The ACK is the only place a
+    command's result appears: there is no result field any more
   * a Griff command whose target is not sysid 1 / compid 25 is counted in the
-    debug block (GFCMDTGT=0, GFCMDRES=-1) and never acked
+    debug block (GFCMDTGT=0) and never acked
   * COMMAND_INT is ignored outright, as handle_command_int() is a no-op
-  * PWRSTAT is battery transistor feedback, not the commanded state, so it
-    passes through 9 (mixed/stale) before settling to 1 or 0
-  * GFSTATE packs as 100*MAIN + 10*NAV + PLD with 9 for unknown (999 at boot)
+  * GFSTATUS packs H*1000000 + CCCC*100 + QQ: H 1 for a fresh Cube heartbeat
+    or 2 for none in 5 s (counted from boot until the first one), CCCC the
+    last Griff command, QQ 9*MAIN + 3*NAV + PLD with 0 OFF, 1 ON, 2 unknown --
+    1000026 at boot
+  * PWRSTAT packs 100*M + 10*B1 + B2: M counts controllers with a voltage
+    frame under 2 s old reading over 20.00 V, and each battery digit is that
+    pack's transistor feedback -- 0 none, 1 fresh OFF, 2 ON but stale, 4 fresh
+    ON, 9 fresh but unusable. On Griff30 a power-on reads 11, then 411 through
+    the 10 s B103 precharge, then 444; the hybrid's battery digits stay 0
+  * BATSER packs the low 12 bits of both pack serials, serial1 << 12 | serial2
   * CLAWSTAT/CLAWLDKG go out only while a Griff Claw is announced on CAN;
     6220 latches a command the claw then follows (or not -- disarmed, absent,
     mid-travel) over its travel time, PD11 commands it too, and a silent claw
@@ -154,8 +169,9 @@ UART7_TEST_MIN_INTERVAL_MS = 500
 UART7_TEST_MAX_INTERVAL_MS = 60000
 UART7_TEST_DEFAULT_INTERVAL_MS = 2000
 
-# firmware packs GXVER as major*1000000 + minor*10000 + patch*100 + build
-GX_VERSION = 1 * 1000000 + 6 * 10000 + 1 * 100 + 0   # 1.6.1+0 -> 1060100
+# firmware packs GXVER as major*1000000 + minor*10000 + patch*100 + build;
+# nval-slimming still carries version.h 1.6.3+0
+GX_VERSION = 1 * 1000000 + 6 * 10000 + 3 * 100 + 0   # 1.6.3+0 -> 1060300
 
 STALE_S = 5.0               # Cube heartbeat / parser / claw staleness threshold
 
@@ -288,7 +304,7 @@ CLAW_RX_OK_BIT = 1 << 12    # rx_message_status (provisional)
 # board 1 (CAN 0xC1), bits 5 and 6 -- and b103.cpp writeOutputs() sends that
 # output byte in ONE CAN frame, never repeated. B103's status frames carry no
 # output state and B100 publishes none, so nothing confirms the lamps: GFNAV and
-# the GFSTATE NAV digit are only the latched command. The lamp state below is
+# the NAV trit of GFSTATUS are only the latched command. The lamp state below is
 # what the sim knows and the GCS cannot.
 NAV_LIGHT_BITS = (1 << 5) | (1 << 6)
 
@@ -332,29 +348,81 @@ PACK_SPOOL_TAU_S = 1.5
 PACK_CAPACITY_AH = 10.0
 PACK_SOC_DEFAULT = (80.0, 60.0) # visibly different, so a mix-up shows in a GCS
 PACK_TEMP_TAU_S = 300.0
+# Nothing in either repo gives a real pack serial; these are the firmware doc's
+# own BATSER example, so the packed value can be checked against it (4219911).
+PACK_SERIAL_DEFAULT = (1030, 1031)
+
+# ------------------------------------------------- PWRSTAT, BATSER, power-up
+# nval_status_encoding.hpp on nval-slimming, fed by battery.cpp (the BMS
+# frames B100 records) and motor_controller_service.cpp (the controllers'
+# voltage frames). Times are kept in ms, as the board does, so that "stale at
+# exactly 2000 ms" means what it says.
+POWER_STATUS_TIMEOUT_MS = 2000  # kPowerStatusTimeoutMs: fresh is < 2000 ms
+POWER_VOLTAGE_MIN_CV = 2000     # kPowerVoltageThresholdCv: strictly > 20.00 V
+BATSER_PERIOD_MS = 60000        # kBatterySerialPublishPeriodMs
+CUBE_HB_TIMEOUT_MS = 5000       # kCubeHeartbeatTimeoutMs
+# 0x021 transistor status, bits 0-5 (Akku CAN-Messages V0.5): 0x10 is HCFET
+# alone, both FETs off under host control; 0x23 is FET request + DSG + CHG.
+# Anything else is unknown to B100. 0x21 -- requested, but only the charge FET
+# closed -- is the sim's choice of one for "inject bat-fault".
+TRANSISTOR_MASK = 0x003F
+TRANSISTOR_OFF = 0x0010
+TRANSISTOR_ON = 0x0023
+TRANSISTOR_FAULT = 0x0021
+BMS_DISCOVERY_S = 5.0           # PollConnectedTime: serials re-read every 5 s
+# BatteryManager::StateMachine() runs a 50 ms step. States 1-5 (broadcast on,
+# both packs heard, 200 ms, BMS error and pack-voltage checks) take about
+# 0.4 s; state 10 sends the B103 precharge command and state 11 then waits 200
+# steps -- 10 s for anything but HerSi -- before prechargeDone() decides
+# whether the packs are told to switch on. States 21 and 30 hold 3 s more
+# before the machine is idle and takes another request. The checks in states
+# 2-5 always pass here: note that the default packs (80/60 %) are 2.4 V apart,
+# which the board's 1.00 V limit (maxVoltageDiff) would refuse.
+PRECHARGE_START_S = 0.4
+PRECHARGE_WAIT_S = 10.0
+POWER_VERIFY_S = 3.0
+# The controllers: a G30 has four SiliXcon FALCONs (MCONEXP 4), and both sim
+# frames are quads. Each sends its 0x620 battery frame, which carries the
+# DC-link voltage PWRSTAT counts, every tick here; online for prechargeDone()
+# means any frame within 1 s. The FALCONs are taken to run off the link they
+# measure, so they are silent below MC_BOOT_V -- an assumption, as is the
+# link's time constant through the precharge resistor and on bleed-down.
+MC_COUNT = 4
+MC_ONLINE_TIMEOUT_MS = 1000     # check_online() default timeout
+MC_BOOT_V = 10.0
+LINK_TAU_S = 1.0
 
 # --------------------------------------------------------------- field sets
-# Grouped by publish schedule, exactly as documented for the real board.
+# Grouped by publish schedule, in the order GA_mavlink.cpp sends them on
+# nval-slimming. CUBEHBTO, GFCMDID, GFCMDRES and GFSTATE are gone altogether,
+# verbose included; GFSTATUS carries what the first, second and fourth said.
+#
+# The verbose set skips the precharge block (PCHSTAT, AIRFRAME, MCONEXP,
+# MCONCNT, MCONMASK, PCHSM, PCHSTEP, PCHCMD, PCHFAIL) that the board sends
+# between GFSTATUS/PWRSTAT and CMDLGCNT: the sim does not model the B103 or
+# the state-machine counters behind it.
 
-NORMAL_1HZ = (
-    "CUBEHBTO", "HBPKTCNT", "CUBEHBCN", "HBID", "HBAUTO",
-    "U7RXCNT", "U7RXAGE", "U7BACKLG",
-    "MVPKTCNT", "MVMSGID", "MVSTATE", "MVPERR", "MVOVR", "MVPARSETO",
-    "U7ERR", "U7RXSTA", "U7TXSTA", "U7HALRC", "U7ARMCNT",
-    "U7RSTCNT", "U7TSTCNT", "U7TSTREM",
-    "CMDLGCNT", "CMDLGID", "CMDLGTGT",
-    "GFCMDCNT", "GFCMDID", "GFCMDRES", "GFSTATE",
-    "PWRSTAT", "PDINSTAT",
-)
+NORMAL_1HZ = ("GFSTATUS", "PWRSTAT")
 VERBOSE_1HZ = (
-    "GFCMDP1", "GFCMDTGT", "GFCMDSYS", "GFCMDCMP", "GFCMDSEQ", "GFCMDAGE",
-    "GFMAIN", "GFNAV", "GFPLD", "GFGIMBAL", "GFRESET",
-    "U7DRNTO", "MVPKTAGE",
+    # publish_cube_heartbeat_debug_telemetry_1hz
+    "HBPKTCNT", "CUBEHBCN", "HBID", "HBAUTO",
+    # publish_uart7_mavlink_parse_debug_telemetry_1hz
+    "U7RXCNT", "U7RXAGE", "U7BACKLG", "U7DRNTO",
+    "MVPKTCNT", "MVPKTAGE", "MVMSGID", "MVSTATE", "MVPERR", "MVOVR", "MVPARSETO",
+    "U7ERR", "U7RXSTA", "U7TXSTA", "U7HALRC",
+    "U7ARMCNT", "U7RSTCNT", "U7TSTCNT", "U7TSTREM",
+    # publish_griff_command_debug_telemetry_1hz, after GFSTATUS and PWRSTAT
+    "CMDLGCNT", "CMDLGID", "CMDLGTGT", "PDINSTAT",
+    "GFCMDP1", "GFCMDTGT", "GFCMDSYS", "GFCMDCMP", "GFCMDSEQ", "GFCMDCNT",
+    "GFMAIN", "GFNAV", "GFPLD", "GFGIMBAL", "GFRESET", "GFCMDAGE",
 )
+# publish_battery_serial_telemetry_1hz: checked every second, sent on the first
+# check, on change, and otherwise every 60 s
+BATSER_ON_CHANGE = ("BATSER",)
 CLAW_5HZ = ("CLAWLDKG", "CLAWSTAT")
 CAN_10S_NORMAL = ("CANBO",)
 CAN_10S_VERBOSE = ("CANERRHI", "CANERRLO", "CANRA", "CANRS", "CANEV", "CANLEC")
-VERSION_60S = ("GXVER",)
+VERSION_60S_VERBOSE = ("GXVER",)   # publish_version_telemetry_60s returns early
 HYBRID_FIELDS = ("ENGRPM", "ENGTEMP", "GENTEMP", "BATTRSV",
                  "HYBSTAT", "HYBREASON", "HYBFLTIME")
 
@@ -364,19 +432,21 @@ HYBRID_FIELDS = ("ENGRPM", "ENGTEMP", "GENTEMP", "BATTRSV",
 # fields go out as INT here to exercise the 252 path too. --all-float matches
 # the firmware byte-for-byte instead.
 INT_VALUES = frozenset((
-    "CUBEHBTO", "HBPKTCNT", "CUBEHBCN", "HBID", "HBAUTO",
+    "HBPKTCNT", "CUBEHBCN", "HBID", "HBAUTO",
     "U7RXCNT", "U7BACKLG", "U7ERR", "U7RXSTA", "U7TXSTA", "U7HALRC",
     "U7ARMCNT", "U7RSTCNT", "U7TSTCNT", "U7TSTREM", "U7DRNTO",
     "MVPKTCNT", "MVMSGID", "MVSTATE", "MVPERR", "MVOVR", "MVPARSETO",
     "CMDLGCNT", "CMDLGID", "CMDLGTGT",
-    "GFCMDCNT", "GFCMDID", "GFCMDRES", "GFCMDTGT", "GFCMDSYS", "GFCMDCMP",
-    "GFCMDSEQ", "GFSTATE", "GFMAIN", "GFNAV", "GFPLD", "GFGIMBAL", "GFRESET",
-    "PWRSTAT", "PDINSTAT",
+    "GFCMDCNT", "GFCMDTGT", "GFCMDSYS", "GFCMDCMP",
+    "GFCMDSEQ", "GFMAIN", "GFNAV", "GFPLD", "GFGIMBAL", "GFRESET",
+    "GFSTATUS", "PWRSTAT", "BATSER", "PDINSTAT",
     "CANBO", "CANERRHI", "CANERRLO", "CANRA", "CANRS", "CANEV", "CANLEC",
     "GXVER", "HYBSTAT", "HYBREASON",
 ))
 # CLAWSTAT is deliberately not in INT_VALUES: it is a status word carried as a
 # float, and the GCS decodes it from NAMED_VALUE_FLOAT exactly as B100 sends it.
+# GFSTATUS (at most 2999926) and BATSER (at most 0xFFFFFF) are sized by the
+# firmware to stay exact in a float, so --all-float loses nothing on them.
 
 SWEEP_RANGES = (
     ("ENGRPM", 0.0, 8000.0),
@@ -387,16 +457,19 @@ SWEEP_RANGES = (
     ("CLAWLDKG", 0.0, 99.9),    # GGC renders "xx.x kg"
 )
 SWEEP_ENUMS = (
-    ("PWRSTAT", (0, 1, 9)),
+    # off; precharging; on; packs' 0x021 stale; pack 2 unknown; one controller
+    # silent; the hybrid, whose battery digits are always 0
+    ("PWRSTAT", (11, 411, 444, 422, 449, 344, 400)),
     ("HYBSTAT", tuple(range(11))),
     ("HYBREASON", tuple(range(8))),
-    ("GFCMDRES", (-1, 0, 2, 3)),
-    ("GFSTATE", (999, 111, 101, 900, 0)),
+    # boot; no Cube heartbeat at boot; Main ON after 6200; the firmware doc's
+    # 6220 example; that with the heartbeat lost; everything ON after 6210
+    ("GFSTATUS", (1000026, 2000026, 1620017, 1622010, 2622010, 1621013)),
+    ("BATSER", (0, 4219911, 0xFFFFFF)),
     ("GFMAIN", (-1, 0, 1)),
     ("GFNAV", (-1, 0, 1)),
     ("GFPLD", (-1, 0, 1)),
     ("GFGIMBAL", (-1, 6230, 6231, 6232)),
-    ("CUBEHBTO", (0, 1)),
     ("CMDLGTGT", (-1, 0, 1)),
     ("PDINSTAT", (0, 1, 10, 11)),
     ("U7RXSTA", (32, 34)),
@@ -411,9 +484,67 @@ def lag(current, target, dt, tau):
     return current + (target - current) * (1.0 - math.exp(-dt / tau))
 
 
-def state_digit(latched):
-    """GFSTATE digit: 1 ON, 0 OFF, 9 unknown."""
-    return 9 if latched < 0 else int(latched)
+# ------------------------------------------------ NAMED_VALUE packing
+# nval_status_encoding.hpp, function for function, with the same integer
+# arguments and ms times, so that the firmware's own test vectors apply as-is.
+
+
+def griff_state_trit(latched):
+    """GA_mavlink.cpp griff_state_trit(): 0 OFF, 1 ON, 2 unknown (-1)."""
+    if latched < 0:
+        return 2
+    return 1 if latched >= 0.5 else 0
+
+
+def pack_griff_status(heartbeat_timed_out, command_id, main, nav, payload):
+    """GFSTATUS = H*1000000 + CCCC*100 + QQ, QQ = 9*MAIN + 3*NAV + PAYLOAD."""
+    heartbeat = 2 if heartbeat_timed_out else 1
+    return heartbeat * 1000000 + command_id * 100 + main * 9 + nav * 3 + payload
+
+
+def is_recent(seen, now_ms, last_seen_ms, timeout_ms):
+    return seen and (now_ms - last_seen_ms) < timeout_ms
+
+
+def battery_power_state(battery_can_recent, transistor_status_seen, now_ms,
+                        transistor_status_last_seen_ms, transistor_status):
+    """One PWRSTAT battery digit: 0 no usable status and not last ON, 1 fresh
+    OFF, 2 last ON but stale, 4 fresh ON, 9 fresh but unknown/unusable."""
+    status = transistor_status & TRANSISTOR_MASK
+    if is_recent(transistor_status_seen, now_ms, transistor_status_last_seen_ms,
+                 POWER_STATUS_TIMEOUT_MS):
+        if status == TRANSISTOR_OFF:
+            return 1
+        if status == TRANSISTOR_ON:
+            return 4
+        return 9
+    if transistor_status_seen and status == TRANSISTOR_ON:
+        return 2
+    return 9 if battery_can_recent else 0
+
+
+def pack_power_status(motor_count, battery1, battery2):
+    """PWRSTAT = 100*M + 10*B1 + B2."""
+    return motor_count * 100 + battery1 * 10 + battery2
+
+
+def pack_battery_serials(serial1, serial2):
+    """BATSER: the low 12 bits of each serial, serial1 in the upper half."""
+    return ((serial1 & 0x0FFF) << 12) | (serial2 & 0x0FFF)
+
+
+def should_publish_battery_serials(has_published, last_value, value, now_ms,
+                                   last_publish_ms):
+    return (not has_published or value != last_value
+            or now_ms - last_publish_ms >= BATSER_PERIOD_MS)
+
+
+def count_recent_voltage_above(samples, now_ms, min_voltage_cv, timeout_ms):
+    """MotorControllerService::count_recent_voltage_above() over (seen,
+    last_seen_ms, voltage_cv) samples, one per configured controller."""
+    return sum(1 for seen, last_seen_ms, voltage_cv in samples
+               if is_recent(seen, now_ms, last_seen_ms, timeout_ms)
+               and voltage_cv > min_voltage_cv)
 
 
 # ------------------------------------------------ TUNNEL payload encoding
@@ -527,11 +658,41 @@ TUNNEL_PAYLOADS = ((TUNNEL_HYBRID_TYPE, TUNNEL_HYBRID_LEN, encode_hybrid_tunnel)
 class Pack:
     """One propulsion pack, as B100's battery manager reads it off CAN."""
 
-    def __init__(self, soc_pct, capacity_ah=PACK_CAPACITY_AH):
+    def __init__(self, soc_pct, capacity_ah=PACK_CAPACITY_AH, serial=0):
         self.soc_pct = soc_pct
         self.capacity_ah = capacity_ah
         self.current_a = PACK_IDLE_A
         self.temp_c = AMBIENT_C
+        # the BMS itself: its identity (0x010) and its FETs (0x021 bytes 2-3)
+        self.serial = serial
+        self.transistor = TRANSISTOR_OFF
+        # B100's battery::battery record of those frames, which is all that
+        # PWRSTAT and BATSER are computed from
+        self.can_status_seen = False
+        self.last_seen_ms = 0
+        self.transistor_status_seen = False
+        self.transistor_status_last_seen_ms = 0
+        self.transistor_status = 0
+        self.known_serial = 0           # serialNo; 0 until discovery answers
+
+    def record_status(self, now_ms, frame_0x021=True, transistor=None):
+        """BatteryManager::newStatus() for this pack's 100 ms broadcast. The
+        0x020/0x022 frames refresh lastSeen only; 0x021 also carries the
+        transistor status."""
+        self.can_status_seen = True
+        self.last_seen_ms = now_ms
+        if frame_0x021:
+            self.transistor_status = self.transistor if transistor is None else transistor
+            self.transistor_status_last_seen_ms = now_ms
+            self.transistor_status_seen = True
+
+    def power_state(self, now_ms):
+        """GA_mavlink.cpp battery_power_state(): this pack's PWRSTAT digit."""
+        can_recent = is_recent(self.can_status_seen, now_ms, self.last_seen_ms,
+                               POWER_STATUS_TIMEOUT_MS)
+        return battery_power_state(can_recent, self.transistor_status_seen, now_ms,
+                                   self.transistor_status_last_seen_ms,
+                                   self.transistor_status)
 
     def rest_v(self):
         """Open-circuit voltage at the present state of charge."""
@@ -589,7 +750,8 @@ class B100:
                  claw_load_kg=CLAW_LOAD_KG, claw_travel_s=CLAW_TRAVEL_S,
                  claw_announce_s=CLAW_ANNOUNCE_S,
                  payload_timeout_s=PAYLOAD_TIMEOUT_S, claw_status_bits=False,
-                 pack_soc=PACK_SOC_DEFAULT, pack_capacity_ah=PACK_CAPACITY_AH):
+                 pack_soc=PACK_SOC_DEFAULT, pack_capacity_ah=PACK_CAPACITY_AH,
+                 pack_serial=PACK_SERIAL_DEFAULT):
         self.t = 0.0
         self.faults = faults
         self.fault_after = fault_after
@@ -610,8 +772,7 @@ class B100:
         self.last_cmd_long = 0
         self.last_cmd_target = -1       # -1 before any command is received
         self.griff_cmd_count = 0
-        self.last_griff_cmd = 0
-        self.last_griff_res = 0
+        self.last_griff_cmd = 0         # 0 until the first, as GFSTATUS CCCC
         self.last_griff_p1 = 0.0
         self.last_griff_tgt = 0
         self.last_griff_sys = 0
@@ -619,9 +780,24 @@ class B100:
         self.last_griff_seq = 0
         self.last_griff_time = None
 
-        # battery transistor feedback behind PWRSTAT
-        self.transistors = None         # None -> stale/unknown -> PWRSTAT 9
-        self.transistor_settle_at = None
+        # main power. On Griff30 BatteryManager::StateMachine() takes a 6200
+        # request only when idle, precharges through the B103 for 10 s and then
+        # switches the packs' transistors. On the hybrid it never runs: Freja
+        # owns the bus and B100 only forwards the request (hybridhandler).
+        self.main_on = False            # hybrid: None while Freja switches
+        self.main_settle_at = None
+        self._pending_main = False
+        self.power_request = None       # smState.powerOn / powerOff
+        self.power_phase = "idle"       # idle | precharge | verify
+        self.power_phase_end = None
+        self.precharge_from = None      # B103 precharge path live from here
+        self.discovery_next = 0.0       # GetIdAll(), at boot and every 5 s
+        # the DC link and the controllers on it: per controller, the (seen,
+        # last_seen_ms, voltage_cv) of its last voltage frame, and the time of
+        # any frame at all for check_online()
+        self.link_v = 0.0
+        self.mc_voltage = [(False, 0, 0)] * MC_COUNT
+        self.mc_last_ms = [None] * MC_COUNT
 
         # engine / hybrid plant
         self.rpm = 0.0
@@ -646,7 +822,8 @@ class B100:
 
         # the propulsion packs B100 reads on battery CAN and republishes as
         # BATTERY_STATUS ids 1 and 2; on both airframes, hybrid or not
-        self.packs = [Pack(soc, pack_capacity_ah) for soc in pack_soc]
+        self.packs = [Pack(soc, pack_capacity_ah, serial)
+                      for soc, serial in zip(pack_soc, pack_serial)]
 
         # the Freja CAN cycle as Receiver tracks it: only an accepted cycle
         # refreshes the sample, and only a fresh sample makes the bridge valid
@@ -788,7 +965,7 @@ class B100:
 
         if not target_match:
             if griff:
-                self._note_griff(msg, target_match=0.0, result=-1)
+                self._note_griff(msg, target_match=0.0)
             return None
 
         if cmd == CMD_MAIN_POWER:
@@ -810,7 +987,7 @@ class B100:
             # firmware acks 6240 before performing the reset
             self.reset = cmd
             result = mav1.MAV_RESULT_ACCEPTED
-            self._note_griff(msg, 1.0, result)
+            self._note_griff(msg, 1.0)
             self.can_restart_attempts += 1
             self.can_restart_ok += 1
             self.can_last_event = 1
@@ -824,16 +1001,17 @@ class B100:
             result = mav1.MAV_RESULT_UNSUPPORTED
 
         if griff:
-            self._note_griff(msg, 1.0, result)
+            self._note_griff(msg, 1.0)
             return result
         # Non-Griff command aimed at us: firmware computes a result but never
         # sends an ACK.
         return None
 
-    def _note_griff(self, msg, target_match, result):
+    def _note_griff(self, msg, target_match):
+        """update_griff_command_debug(). The result is no longer recorded
+        (GFCMDRES is gone); it leaves only in the COMMAND_ACK."""
         self.griff_cmd_count += 1
         self.last_griff_cmd = msg.command
-        self.last_griff_res = int(result)
         self.last_griff_p1 = msg.param1
         self.last_griff_tgt = int(target_match)
         self.last_griff_sys = msg.get_srcSystem()
@@ -842,13 +1020,8 @@ class B100:
         self.last_griff_time = self.t
 
     def _cmd_main_power(self, msg):
-        if msg.param1 == 1:
-            self._set_transistors(True)
-            self.main = 1
-            return mav1.MAV_RESULT_ACCEPTED
-        if msg.param1 == 0:
-            self._set_transistors(False)
-            self.main = 0
+        if msg.param1 in (0, 1):
+            self.command_main_power(msg.param1 == 1)
             return mav1.MAV_RESULT_ACCEPTED
         if msg.param1 == 3 and msg.param2 == 0:      # "Power On Freja"
             return mav1.MAV_RESULT_ACCEPTED
@@ -893,27 +1066,183 @@ class B100:
         self.uart7_test_next = self.t
         return mav1.MAV_RESULT_ACCEPTED
 
-    # ------------------------------------------------------------------ plant
+    # ------------------------------------------------------------ main power
 
-    def _set_transistors(self, on):
-        """Commanding power does not move PWRSTAT instantly; the battery CAN
-        status goes stale/mixed first, which the board reports as 9."""
-        self.transistors = None
-        self.transistor_settle_at = self.t + 1.5
-        self._pending_transistors = on
+    def ms(self):
+        """HAL_GetTick(): sim time in whole ms, as the board compares it."""
+        return int(round(self.t * 1000.0))
+
+    def command_main_power(self, on):
+        """6200 param1=1/0 as handle_command_powerOnOff applies it: latch
+        GFMAIN and hand the request to whatever owns the bus. The board
+        refuses a power-off while armed (state 99, and hybridhandler checks
+        the armed bit too); the sim does not model that refusal."""
+        self.main = 1 if on else 0
+        if self.hybrid:
+            # forwarded to Freja every 500 ms; the bus follows once it switches
+            self.main_on = None
+            self.main_settle_at = self.t + 1.5
+            self._pending_main = on
+        else:
+            # batteryControl() only sets a flag, which the state machine takes
+            # when idle: the latest request wins, and a power-off sent during
+            # the precharge waits until the packs have switched on and settled
+            self.power_request = on
+
+    def boot_powered(self):
+        """--power-on: as if main power had been switched on before boot."""
+        self.main = 1
+        if self.hybrid:
+            self._main_switched(True)
+        else:
+            self._switch_packs(True)
+            self.link_v = sum(p.voltage() for p in self.packs) / len(self.packs)
+
+    def _main_switched(self, on):
+        self.main_on = on
+        if on:
+            self.powered_at = self.t
+        else:
+            self.powered_at = None
+            self.normal_entered = False
+
+    def _switch_packs(self, on):
+        """powerOnMessage()/powerOffMessage() to both packs. Each BMS acts on
+        it, and its next 100 ms 0x021 frame says so."""
+        for pack in self.packs:
+            pack.transistor = TRANSISTOR_ON if on else TRANSISTOR_OFF
+        self._main_switched(on)
+
+    def controllers_online(self):
+        """How many FALCONs check_online() passes: any frame within 1 s."""
+        now_ms = self.ms()
+        return sum(1 for last_ms in self.mc_last_ms
+                   if last_ms is not None and now_ms - last_ms < MC_ONLINE_TIMEOUT_MS)
+
+    def _step_battery_manager(self):
+        """BatteryManager::StateMachine(), reduced to what PWRSTAT can see."""
+        if self.power_phase == "idle":
+            if self.power_request is None:
+                return
+            on, self.power_request = self.power_request, None
+            if on:
+                # states 1-5, then 10: the B103 starts charging the link
+                self.power_phase = "precharge"
+                self.precharge_from = self.t + PRECHARGE_START_S
+                self.power_phase_end = self.precharge_from + PRECHARGE_WAIT_S
+            else:
+                self._switch_packs(False)       # states 50-55
+            return
+        if self.t < self.power_phase_end:
+            return
+        if self.power_phase == "precharge":
+            self.precharge_from = None
+            # state 12: prechargeDone() wants every controller online (and the
+            # B103 "on", which it always is here); otherwise state 50 powers off
+            if self.controllers_online() == MC_COUNT:
+                self._switch_packs(True)        # states 20-22
+                self.power_phase = "verify"
+                self.power_phase_end = self.t + POWER_VERIFY_S
+                return
+            self._switch_packs(False)
+        self.power_phase = "idle"
+
+    def _step_power_feedback(self, dt):
+        """The DC link, then the frames B100 records from it: each controller's
+        voltage frame and each pack's status broadcast."""
+        now_ms = self.ms()
+        if self.hybrid:
+            self.link_v = self.bus_v            # Freja's bus is the link
+        else:
+            live = (any(p.transistor == TRANSISTOR_ON for p in self.packs)
+                    or (self.precharge_from is not None
+                        and self.t >= self.precharge_from))
+            target = sum(p.voltage() for p in self.packs) / len(self.packs) if live else 0.0
+            self.link_v = lag(self.link_v, target, dt, LINK_TAU_S)
+        if self.link_v >= MC_BOOT_V:
+            voltage_cv = int(round(self.link_v * 100.0))
+            for i in range(MC_COUNT):
+                if i == MC_COUNT - 1 and self.injected("mc-dropout"):
+                    continue
+                self.mc_voltage[i] = (True, now_ms, voltage_cv)
+                self.mc_last_ms[i] = now_ms
+
+        if self.hybrid:
+            # batteryhandler() empties Battery[] on every pass once Freja is
+            # installed, so B100 holds no pack status and no serial there
+            return
+        if self.t >= self.discovery_next:
+            self.discovery_next = self.t + BMS_DISCOVERY_S
+            for pack in self.packs:
+                pack.known_serial = pack.serial
+        # StayAlive and broadcastOn every 500 ms keep both packs broadcasting
+        # whether or not main power is on
+        for i, pack in enumerate(self.packs):
+            pack.record_status(
+                now_ms, frame_0x021=not self.injected("bat-stale"),
+                transistor=(TRANSISTOR_FAULT
+                            if i == 1 and self.injected("bat-fault") else None))
+
+    def power_status(self):
+        """PWRSTAT as get_power_status_telemetry_value() packs it."""
+        now_ms = self.ms()
+        motors = count_recent_voltage_above(self.mc_voltage, now_ms,
+                                            POWER_VOLTAGE_MIN_CV,
+                                            POWER_STATUS_TIMEOUT_MS)
+        return pack_power_status(motors, self.packs[0].power_state(now_ms),
+                                 self.packs[1].power_state(now_ms))
+
+    def battery_serials(self):
+        """BATSER as publish_battery_serial_telemetry_1hz() packs it."""
+        return pack_battery_serials(self.packs[0].known_serial,
+                                    self.packs[1].known_serial)
+
+    def cube_heartbeat_timed_out(self):
+        """GA_mavlink.cpp cube_heartbeat_timed_out(): none for 5 s, counting
+        from boot until the first one arrives."""
+        if self.injected("cube-loss"):
+            return True
+        if self.last_cube_hb is None:
+            return self.ms() >= CUBE_HB_TIMEOUT_MS
+        return self.ms() - int(round(self.last_cube_hb * 1000.0)) >= CUBE_HB_TIMEOUT_MS
+
+    def griff_status(self):
+        """GFSTATUS as get_griff_status_telemetry_value() packs it."""
+        return pack_griff_status(self.cube_heartbeat_timed_out(), self.last_griff_cmd,
+                                 griff_state_trit(self.main),
+                                 griff_state_trit(self.nav),
+                                 griff_state_trit(self.payload))
+
+    def power_summary(self):
+        """Main power as the board sees it, digit by digit."""
+        now_ms = self.ms()
+        if self.hybrid:
+            seq = "Freja %s" % {True: "ON", False: "off", None: "switching"}[self.main_on]
+        elif self.power_phase == "idle":
+            seq = "idle"
+        else:
+            seq = "%s %.1fs left" % (self.power_phase, self.power_phase_end - self.t)
+        codes = "/".join(str(p.power_state(now_ms)) for p in self.packs)
+        return ("power: PWRSTAT=%03d | %s%s | link %.1fV, %d/%d controllers online"
+                " | battery digits %s | BATSER=%d (%d/%d)"
+                % (self.power_status(), seq,
+                   ", request %s queued" % ("on" if self.power_request else "off")
+                   if self.power_request is not None else "",
+                   self.link_v, self.controllers_online(), MC_COUNT, codes,
+                   self.battery_serials(), self.packs[0].known_serial,
+                   self.packs[1].known_serial))
+
+    # ------------------------------------------------------------------ plant
 
     def step(self, dt):
         self.t += dt
 
-        if (self.transistor_settle_at is not None
-                and self.t >= self.transistor_settle_at):
-            self.transistors = self._pending_transistors
-            self.transistor_settle_at = None
-            if self.transistors:
-                self.powered_at = self.t
-            else:
-                self.powered_at = None
-                self.normal_entered = False
+        if self.hybrid:
+            if self.main_settle_at is not None and self.t >= self.main_settle_at:
+                self.main_settle_at = None
+                self._main_switched(self._pending_main)
+        else:
+            self._step_battery_manager()
 
         # command-driven UART7 restart test
         if self.uart7_test_remaining > 0 and self.uart7_test_next is not None:
@@ -927,6 +1256,7 @@ class B100:
         self._step_packs(dt)
         if self.hybrid:
             self._step_hybrid(dt)
+        self._step_power_feedback(dt)
 
     # ---------------------------------------------------- propulsion packs
 
@@ -1135,7 +1465,7 @@ class B100:
             self.fault_fired = True
             self.set_inj("gen-lost", self.fault_duration)
 
-        powered = bool(self.transistors)
+        powered = bool(self.main_on)
         gen_lost = self._generator_lost(powered)   # latches; call once per step
 
         if not powered:
@@ -1233,7 +1563,7 @@ class B100:
     def freja(self):
         """What B100 would put in the two TUNNEL payloads this tick."""
         bridge, age_ms = self.bridge()
-        powered = bool(self.transistors)
+        powered = bool(self.main_on)
         engine_running = self.rpm > 500.0
         gen_online = powered and not self.gen_lost and self.rpm > IDLE_RPM
         charging = gen_online and not self.reserve_hold and self.reserve_s < RESERVE_FULL_S
@@ -1382,16 +1712,7 @@ class B100:
 
     # -------------------------------------------------------------- telemetry
 
-    def pwrstat(self):
-        """1 both transistors ON, 0 both OFF, 9 mixed/fault/unknown/stale."""
-        if self.transistors is None:
-            return 9
-        return 1 if self.transistors else 0
-
     def values(self):
-        cube_ok = (self.last_cube_hb is not None
-                   and self.t - self.last_cube_hb < STALE_S
-                   and not self.injected("cube-loss"))
         rx_age = -1.0 if self.last_rx is None else self.t - self.last_rx
         pkt_age = -1.0 if self.last_pkt is None else self.t - self.last_pkt
         cmd_age = -1.0 if self.last_griff_time is None else self.t - self.last_griff_time
@@ -1401,8 +1722,12 @@ class B100:
         uart7_err = self.injected("uart7-err")
 
         values = {
+            # --- normal set: status, power and pack identity
+            "GFSTATUS": self.griff_status(),
+            "PWRSTAT": self.power_status(),
+            "BATSER": self.battery_serials(),
+
             # --- Cube link over UART7
-            "CUBEHBTO": 0 if cube_ok else 1,
             "HBPKTCNT": self.hb_pkts,
             "CUBEHBCN": self.cube_hbs,
             "HBID": self.last_hb_id,
@@ -1434,8 +1759,6 @@ class B100:
             "CMDLGID": self.last_cmd_long,
             "CMDLGTGT": self.last_cmd_target,
             "GFCMDCNT": self.griff_cmd_count,
-            "GFCMDID": self.last_griff_cmd,
-            "GFCMDRES": self.last_griff_res,
             "GFCMDP1": self.last_griff_p1,
             "GFCMDTGT": self.last_griff_tgt,
             "GFCMDSYS": self.last_griff_sys,
@@ -1447,12 +1770,8 @@ class B100:
             "GFPLD": self.payload,
             "GFGIMBAL": self.gimbal,
             "GFRESET": self.reset,
-            "GFSTATE": (100 * state_digit(self.main)
-                        + 10 * state_digit(self.nav)
-                        + state_digit(self.payload)),
 
-            # --- power / IO
-            "PWRSTAT": 9 if self.injected("pwr-mixed") else self.pwrstat(),
+            # --- IO
             # the physical pins: PD11 is the claw input, PD12 idles low
             "PDINSTAT": 10 * self.pd11 + 0,
             # only published while claw_publishing(); see the main loop
@@ -1488,13 +1807,10 @@ class B100:
         """One line of what is actually being published, pins included."""
         hyb = int(self.forced.get("HYBSTAT", self.hyb))
         reason = int(self.forced.get("HYBREASON", self.reason))
-        return ("PWRSTAT=%d GFSTATE=%03d HYBSTAT=%d %s%s HYBREASON=%d %s%s "
+        return ("GFSTATUS=%07d PWRSTAT=%03d HYBSTAT=%d %s%s HYBREASON=%d %s%s "
                 "rsv=%.0fs armed=%d%s"
-                % (self.forced.get("PWRSTAT", self.pwrstat()),
-                   self.forced.get("GFSTATE",
-                                   100 * state_digit(self.main)
-                                   + 10 * state_digit(self.nav)
-                                   + state_digit(self.payload)),
+                % (self.forced.get("GFSTATUS", self.griff_status()),
+                   self.forced.get("PWRSTAT", self.power_status()),
                    hyb, HYB_NAMES.get(hyb, "?"),
                    " (pinned, plant says %d)" % self.hyb
                    if "HYBSTAT" in self.forced else "",
@@ -1502,6 +1818,7 @@ class B100:
                    " (pinned)" if "HYBREASON" in self.forced else "",
                    self.reserve_s, int(self.armed),
                    "  latched" if self.gen_latched else "")
+                + "\n    " + self.power_summary()
                 + "\n    " + self.claw_summary()
                 + "\n    " + self.nav_summary()
                 + "\n    " + self.packs_summary()
@@ -1524,8 +1841,9 @@ class B100:
 # and canned timelines. Commands are plain lines, so the same strings work typed
 # at the terminal, piped in, or listed inside a scenario.
 
-ALL_FIELDS = frozenset(NORMAL_1HZ + VERBOSE_1HZ + CLAW_5HZ + CAN_10S_NORMAL
-                       + CAN_10S_VERBOSE + VERSION_60S + HYBRID_FIELDS)
+ALL_FIELDS = frozenset(NORMAL_1HZ + VERBOSE_1HZ + BATSER_ON_CHANGE + CLAW_5HZ
+                       + CAN_10S_NORMAL + CAN_10S_VERBOSE + VERSION_60S_VERBOSE
+                       + HYBRID_FIELDS)
 
 # name -> (default duration in seconds or None for "until cleared", help)
 INJECTIONS = {
@@ -1547,7 +1865,7 @@ INJECTIONS = {
     "soc-estimated": (None, "SOC is estimated, not measured -> energy flag bit 1"),
     "mav-stale":     (5.0,  "stop publishing hybrid data entirely -- both TUNNEL "
                             "payloads and the NAMED_VALUE block"),
-    "cube-loss":     (None, "no Cube heartbeat on UART7 -> CUBEHBTO 1"),
+    "cube-loss":     (None, "no Cube heartbeat on UART7 -> GFSTATUS leads with 2"),
     "parse-timeout": (None, "bytes arrive but do not parse -> MVPARSETO 1"),
     "claw-stale":    (None, "claw status frames stop (the claw still announces "
                             "itself) -> CLAWLDKG/CLAWSTAT freeze, then -999 "
@@ -1555,13 +1873,20 @@ INJECTIONS = {
     "uart7-err":     (None, "UART7 error -> U7ERR 8, U7RXSTA 32"),
     "nav-frame-lost": (None, "nav light CAN frames to B103 are lost -> 6210 "
                              "ACCEPTED, GFNAV moves, the lamps do not"),
-    "pwr-mixed":     (None, "battery transistor feedback mixed -> PWRSTAT 9"),
+    "bat-stale":     (None, "both packs stop sending 0x021 (0x020 still arrives) "
+                            "-> battery digits 2 if last ON, 9 if not, after 2 s"),
+    "bat-fault":     (None, "pack 2 reports transistor bits 0x21, neither ON nor "
+                            "OFF -> its PWRSTAT digit 9 (Griff30)"),
+    "mc-dropout":    (None, "controller 4 stops sending voltage frames -> PWRSTAT "
+                            "M 3 after 2 s; a power-on then fails at precharge"),
 }
 
 HELP = """commands (one per line, or several separated by ';')
   help                      this list
   status                    print the resolved state
-  power on|off              as if Griff command 6200 param1=1/0 arrived
+  power on|off              as if Griff command 6200 param1=1/0 arrived; on
+                            Griff30 the packs switch after the 10 s precharge
+  power                     print PWRSTAT digit by digit and the power-up phase
   nav|payload on|off        as if 6210 / 6220 arrived (6220: claw open/close)
   nav                       print nav lights: latched command vs actual lamps
   b103 online|offline       B103 board 1, which drives the nav lights; while
@@ -1585,6 +1910,8 @@ HELP = """commands (one per line, or several separated by ';')
   reserve <seconds>         set BATTRSV and hold it there
   pack <1|2> <soc%>         set a propulsion pack's state of charge (BATTERY_STATUS
                             id 1 or 2); voltage follows it
+  pack <1|2> serial <n>     swap in a pack with this serial; B100 reads it at its
+                            next 5 s discovery poll and BATSER goes out on change
   hyb <0-10> [reason]       pin HYBSTAT (and HYBREASON)
   tunnel                    hex-dump the two TUNNEL payloads as they go out
   force <FIELD> <value>     pin any published field, e.g. force CLAWSTAT -999
@@ -1727,18 +2054,26 @@ SCENARIOS = {
     "b100-faults": (
         "B100 link, claw, CAN and power faults; no hybrid involvement", [
             (0.0, "clear all"), (0.0, "power on"), (0.0, "payload on"),
-            (2.0, "say Cube heartbeat lost: expect CUBEHBTO 1"),
+            (2.0, "say Cube heartbeat lost: expect GFSTATUS to lead with 2"),
             (2.0, "inject cube-loss 6"),
-            (9.0, "say parser starved: expect MVPARSETO 1"),
+            (9.0, "say parser starved: expect MVPARSETO 1 (verbose set)"),
             (9.0, "inject parse-timeout 6"),
             (16.0, "say claw stale: CLAWLDKG/CLAWSTAT freeze, then -999 "
                    "from 5 s on"),
             (16.0, "inject claw-stale 7"),
             (23.0, "say UART7 error and CAN bus-off"),
             (23.0, "inject uart7-err 6"), (23.0, "can-busoff"),
-            (30.0, "say transistor feedback mixed: expect PWRSTAT 9"),
-            (30.0, "inject pwr-mixed 6"),
-            (37.0, "clear all"),
+            (30.0, "power"),
+            (30.0, "say packs' 0x021 status stops: Griff30 PWRSTAT 444 -> 422 "
+                   "after 2 s (the hybrid's battery digits are always 0)"),
+            (30.0, "inject bat-stale 6"), (33.0, "power"),
+            (37.0, "say pack 2 reports an unknown transistor combination: "
+                   "expect 449 on Griff30"),
+            (37.0, "inject bat-fault 5"), (38.0, "power"),
+            (43.0, "say controller 4 stops reporting voltage: M drops to 3 "
+                   "after 2 s, 344 on Griff30"),
+            (43.0, "inject mc-dropout 5"), (46.0, "power"),
+            (49.0, "clear all"),
         ]),
     "claw": (
         "Griff Claw: detection, open/close, load, PD11, disarmed, stale, unplug", [
@@ -1788,10 +2123,10 @@ SCENARIOS = {
     "nav": (
         "nav lights: the GCS sees only the latched command, never the lamps", [
             (0.0, "clear all"), (0.0, "b103 online"), (0.0, "nav off"),
-            (0.0, "say GFNAV (verbose set) and the GFSTATE NAV digit are all "
-                  "B100 reports; nothing confirms the lamps"),
+            (0.0, "say GFNAV (verbose set) and the NAV trit of GFSTATUS are "
+                  "all B100 reports; nothing confirms the lamps"),
             (0.0, "nav"),
-            (3.0, "say nav on: lamps on, GFNAV 1, GFSTATE x1x"),
+            (3.0, "say nav on: lamps on, GFNAV 1, NAV trit of GFSTATUS 1"),
             (3.0, "nav on"), (4.0, "nav"),
             (7.0, "say nav off"), (7.0, "nav off"), (8.0, "nav"),
             (11.0, "say B103 board 1 drops off CAN, then nav on: ACK ACCEPTED, "
@@ -1878,10 +2213,15 @@ class Console:
             elif cmd == "status":
                 self.log("  t=%6.1f  %s" % (b.t, b.summary()))
             elif cmd == "power":
+                if not args or args[0].lower() == "status":
+                    self.log("  t=%6.1f  %s" % (b.t, b.power_summary()))
+                    return
                 on = self._onoff(args)
-                b._set_transistors(on)
-                b.main = 1 if on else 0
-                self._ok(quiet, "main power %s" % ("ON" if on else "OFF"))
+                b.command_main_power(on)
+                self._ok(quiet, "main power %s%s"
+                         % ("ON" if on else "OFF",
+                            "" if b.hybrid else " requested (packs switch %s)"
+                            % ("after the 10 s precharge" if on else "when idle")))
             elif cmd == "nav":
                 if not args or args[0].lower() == "status":
                     self.log("  t=%6.1f  %s" % (b.t, b.nav_summary()))
@@ -1919,6 +2259,11 @@ class Console:
                 self._ok(quiet, "BATTRSV=%.0fs (held)" % b.reserve_s)
             elif cmd == "pack":
                 pack = b.packs[int(args[0]) - 1]
+                if args[1].lower() == "serial":
+                    pack.serial = int(args[2], 0)
+                    self._ok(quiet, "pack %s serial %d; B100 reads it within %gs"
+                             % (args[0], pack.serial, BMS_DISCOVERY_S))
+                    return
                 pack.soc_pct = max(0.0, min(100.0, float(args[1])))
                 self._ok(quiet, b.packs_summary())
             elif cmd == "hyb":
@@ -2221,6 +2566,11 @@ def main():
     ap.add_argument("--pack-capacity", type=float, default=PACK_CAPACITY_AH,
                     help="capacity of each propulsion pack in Ah; sets how fast "
                          "SoC drains (default: %(default)s)")
+    ap.add_argument("--pack-serial", type=int, nargs=PACK_COUNT,
+                    default=list(PACK_SERIAL_DEFAULT), metavar="N",
+                    help="BMS serial numbers of packs 1 and 2, as BATSER packs "
+                         "their low 12 bits; Griff30 only, the hybrid's B100 "
+                         "holds none (default: %(default)s)")
     ap.add_argument("--claw", choices=("fitted", "none"), default="fitted",
                     help="whether a Griff Claw is plugged in at boot; with none, "
                          "B100 never sends CLAWSTAT/CLAWLDKG (default: %(default)s)")
@@ -2301,12 +2651,11 @@ def main():
                 payload_timeout_s=args.payload_timeout,
                 claw_status_bits=args.claw_status_bits,
                 pack_soc=args.pack_soc,
-                pack_capacity_ah=args.pack_capacity)
+                pack_capacity_ah=args.pack_capacity,
+                pack_serial=args.pack_serial)
     b100.verbose = args.verbose_nval
     if args.power_on:
-        b100.main = 1
-        b100.transistors = True
-        b100.powered_at = 0.0
+        b100.boot_powered()
 
     def send(name, value):
         key = name.encode("ascii")[:9]
@@ -2336,6 +2685,8 @@ def main():
     boot_ms = 0
     due_1hz = due_can = due_ver = due_hyb = due_claw = due_hb = due_log = 0.0
     due_tunnel = due_batt = 0.0
+    # publish_battery_serial_telemetry_1hz()'s own memory
+    batser_published, batser_last, batser_last_ms = False, 0, 0
 
     while True:
         cycle_start = time.time()
@@ -2408,6 +2759,15 @@ def main():
                 if b100.verbose:
                     for name in VERBOSE_1HZ:
                         send(name, values[name])
+                # BATSER is checked every second but only sent on the first
+                # check, on change, or 60 s after it last went out
+                for name in BATSER_ON_CHANGE:
+                    if should_publish_battery_serials(batser_published, batser_last,
+                                                      values[name], boot_ms,
+                                                      batser_last_ms):
+                        send(name, values[name])
+                        batser_published = True
+                        batser_last, batser_last_ms = values[name], boot_ms
             # 10 Hz per GRIFF-HYB-ICD-001 s6; "mav-stale" stops it entirely so
             # that the receiver's own staleness timeout can be demonstrated
             if (not _publish_done and now >= due_hyb and nval_on
@@ -2423,9 +2783,12 @@ def main():
                     for name in CAN_10S_VERBOSE:
                         send(name, values[name])
             if not _publish_done and now >= due_ver:    # 60 s
+                # the timer runs regardless, so turning verbose on does not
+                # bring GXVER forward: it waits for the next 60 s tick
                 due_ver = now + 60.0
-                for name in VERSION_60S:
-                    send(name, values[name])
+                if b100.verbose:
+                    for name in VERSION_60S_VERBOSE:
+                        send(name, values[name])
 
         # The firmware's FrejaTunnelTimer is independent of the NAMED_VALUE
         # schedule, so this is not gated by --minimal. "mav-stale" stops it, to
@@ -2458,10 +2821,10 @@ def main():
                              for p in b100.packs)
             if b100.hybrid:
                 bridge, age_ms = b100.bridge()
-                print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d HYB=%d %-26s rpm=%5.0f "
+                print("t=%6.1f  GFSTATUS=%07d PWRSTAT=%03d HYB=%d %-26s rpm=%5.0f "
                       "rsv=%5.0fs fltT=%5.0fs claw=%-11s brg=%d/%s "
                       "packs=%s cmds=%d%s"
-                      % (now, values["PWRSTAT"], values["GFSTATE"],
+                      % (now, values["GFSTATUS"], values["PWRSTAT"],
                          values["HYBSTAT"],
                          HYB_NAMES.get(values["HYBSTAT"], "?")
                          + ("/" + RSN_NAMES.get(values["HYBREASON"], "?")
@@ -2472,13 +2835,13 @@ def main():
                          "never" if age_ms == AGE_NEVER else "%dms" % age_ms,
                          packs, values["GFCMDCNT"], pinned))
             else:
-                print("t=%6.1f  PWRSTAT=%d GFSTATE=%03d nav=%d lamps=%-3s "
+                print("t=%6.1f  GFSTATUS=%07d PWRSTAT=%03d %s nav=%d lamps=%-3s "
                       "pld=%d claw=%-11s cubeHB=%s packs=%s cmds=%d%s"
-                      % (now, values["PWRSTAT"], values["GFSTATE"],
-                         values["GFNAV"],
+                      % (now, values["GFSTATUS"], values["PWRSTAT"],
+                         b100.power_phase, values["GFNAV"],
                          "ON" if b100.nav_lights_on() else "off",
                          values["GFPLD"], claw,
-                         "timeout" if values["CUBEHBTO"] else "ok",
+                         "timeout" if b100.cube_heartbeat_timed_out() else "ok",
                          packs, values["GFCMDCNT"], pinned))
 
         time.sleep(max(0.0, tick - (time.time() - cycle_start)))
