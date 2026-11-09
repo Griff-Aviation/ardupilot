@@ -103,6 +103,27 @@ the sim sends one `BATTERY_STATUS` per pack every 500 ms (2 Hz each) from
 
 These go out on their own timer in every mode. `--minimal` doesn't stop them.
 
+### A pack that stops reporting
+
+`pack <1|2> lost` makes that pack's BMS go silent, as with the battery
+unplugged or the aircraft on bench power through the power pins. `pack <1|2>
+back` brings it back. Only the telemetry stops: the pack keeps its FET state,
+keeps powering the link and keeps draining. B100 keeps sending
+`BATTERY_STATUS` for it anyway:
+
+- For the rest of the current 5 s `tlmTime` window it repeats the pack's last
+  values.
+- At the end of the first window with no status, `batteryhandler()` clears the
+  pack's record (`Battery[i] = {}`), so it arrives 5-10 s after the loss.
+  From then on the pack is sent as 0 V, 0 A, 0 % and 0 °C, still with
+  `charge_state` OK.
+- `BATSER` drops the pack's serial. Its `PWRSTAT` digit goes stale after 2 s,
+  well before the zero-fill: 2 if the pack was last ON, otherwise 0.
+
+The autopilot accepts the 0 V as a reading and stays healthy, because messages
+keep arriving. It republishes the pack with no voltage (`voltages[0]` =
+`UINT16_MAX`) but 0 %. That is the GGC "Ok with no battery" case.
+
 ### The packs (plant model, not B100 behaviour)
 
 - **SoC** starts at 80 % for pack 1 and 60 % for pack 2 (`--pack-soc 80 60`),

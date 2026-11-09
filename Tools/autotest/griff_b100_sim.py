@@ -370,6 +370,7 @@ TRANSISTOR_OFF = 0x0010
 TRANSISTOR_ON = 0x0023
 TRANSISTOR_FAULT = 0x0021
 BMS_DISCOVERY_S = 5.0           # PollConnectedTime: serials re-read every 5 s
+BMS_TLM_WINDOW_S = 5.0          # tlmTime: a pack silent for a whole window is zeroed
 # BatteryManager::StateMachine() runs a 50 ms step. States 1-5 (broadcast on,
 # both packs heard, 200 ms, BMS error and pack-voltage checks) take about
 # 0.4 s; state 10 sends the B103 precharge command and state 11 then waits 200
@@ -674,6 +675,12 @@ class Pack:
         self.transistor_status_last_seen_ms = 0
         self.transistor_status = 0
         self.known_serial = 0           # serialNo; 0 until discovery answers
+        # the BMS has gone quiet (battery unplugged, or bench power with no
+        # battery): it sends no status and does not answer discovery
+        self.lost = False
+        self.tlm_received = False       # tlmMsgRecived, for the current window
+        self.record_zeroed = False      # Battery[i] = {} after a silent window
+        self.held_fields = None         # what B100 still sends until then
 
     def record_status(self, now_ms, frame_0x021=True, transistor=None):
         """BatteryManager::newStatus() for this pack's 100 ms broadcast. The
@@ -681,10 +688,23 @@ class Pack:
         transistor status."""
         self.can_status_seen = True
         self.last_seen_ms = now_ms
+        self.tlm_received = True
+        self.record_zeroed = False
         if frame_0x021:
             self.transistor_status = self.transistor if transistor is None else transistor
             self.transistor_status_last_seen_ms = now_ms
             self.transistor_status_seen = True
+
+    def zero_record(self):
+        """batteryhandler(): Battery[i] = {} once a tlmTime window passes with
+        no status from this pack. Everything B100 reports about it reads 0."""
+        self.can_status_seen = False
+        self.last_seen_ms = 0
+        self.transistor_status_seen = False
+        self.transistor_status_last_seen_ms = 0
+        self.transistor_status = 0
+        self.known_serial = 0
+        self.record_zeroed = True
 
     def power_state(self, now_ms):
         """GA_mavlink.cpp battery_power_state(): this pack's PWRSTAT digit."""
@@ -723,7 +743,22 @@ def battery_status_fields(index, pack):
     consumption estimate, and always reports charge_state OK. temperature is
     the BMS cellTemp passed straight through; it is sent here in cdegC, which
     is what the field means, but the BMS's own unit is unconfirmed.
+
+    A lost pack keeps its last values until B100 zeroes its record, and is
+    then sent as 0 V, 0 A, 0 %, 0 degC -- still OK, and still every 500 ms.
     """
+    if pack.lost and not pack.record_zeroed and pack.held_fields is not None:
+        return pack.held_fields
+    if pack.record_zeroed:
+        fields = _battery_status_fields(index, pack)
+        fields.update(temperature=0, voltages=[0] * 10, current_battery=0,
+                      battery_remaining=0)
+        return fields
+    pack.held_fields = _battery_status_fields(index, pack)
+    return pack.held_fields
+
+
+def _battery_status_fields(index, pack):
     return dict(
         id=index + 1,
         battery_function=mav1.MAV_BATTERY_FUNCTION_PROPULSION,
@@ -792,6 +827,7 @@ class B100:
         self.power_phase_end = None
         self.precharge_from = None      # B103 precharge path live from here
         self.discovery_next = 0.0       # GetIdAll(), at boot and every 5 s
+        self.tlm_window_next = BMS_TLM_WINDOW_S
         # the DC link and the controllers on it: per controller, the (seen,
         # last_seen_ms, voltage_cv) of its last voltage frame, and the time of
         # any frame at all for check_online()
@@ -1174,10 +1210,19 @@ class B100:
         if self.t >= self.discovery_next:
             self.discovery_next = self.t + BMS_DISCOVERY_S
             for pack in self.packs:
-                pack.known_serial = pack.serial
+                if not pack.lost:
+                    pack.known_serial = pack.serial
+        if self.t >= self.tlm_window_next:
+            self.tlm_window_next = self.t + BMS_TLM_WINDOW_S
+            for pack in self.packs:
+                if not pack.tlm_received:
+                    pack.zero_record()
+                pack.tlm_received = False
         # StayAlive and broadcastOn every 500 ms keep both packs broadcasting
         # whether or not main power is on
         for i, pack in enumerate(self.packs):
+            if pack.lost:
+                continue
             pack.record_status(
                 now_ms, frame_0x021=not self.injected("bat-stale"),
                 transistor=(TRANSISTOR_FAULT
@@ -1271,7 +1316,9 @@ class B100:
 
     def packs_summary(self):
         return "packs: " + "  ".join(
-            "id%d %.2fV %.1fA %.1f%%" % (i + 1, p.voltage(), p.current_a, p.soc_pct)
+            "id%d %.2fV %.1fA %.1f%%%s" % (i + 1, p.voltage(), p.current_a, p.soc_pct,
+                                         (" (lost, zeroed)" if p.record_zeroed else " (lost)")
+                                         if p.lost else "")
             for i, p in enumerate(self.packs))
 
     # ------------------------------------------------------------ nav lights
@@ -1912,6 +1959,8 @@ HELP = """commands (one per line, or several separated by ';')
                             id 1 or 2); voltage follows it
   pack <1|2> serial <n>     swap in a pack with this serial; B100 reads it at its
                             next 5 s discovery poll and BATSER goes out on change
+  pack <1|2> lost|back      the pack's BMS goes silent / reports again; B100
+                            keeps sending BATTERY_STATUS, zeroed after 5-10 s
   hyb <0-10> [reason]       pin HYBSTAT (and HYBREASON)
   tunnel                    hex-dump the two TUNNEL payloads as they go out
   force <FIELD> <value>     pin any published field, e.g. force CLAWSTAT -999
@@ -2259,6 +2308,13 @@ class Console:
                 self._ok(quiet, "BATTRSV=%.0fs (held)" % b.reserve_s)
             elif cmd == "pack":
                 pack = b.packs[int(args[0]) - 1]
+                if args[1].lower() in ("lost", "back"):
+                    pack.lost = args[1].lower() == "lost"
+                    self._ok(quiet, "pack %s %s" % (args[0], (
+                        "silent; B100 zeroes it within %g-%gs"
+                        % (BMS_TLM_WINDOW_S, 2 * BMS_TLM_WINDOW_S))
+                        if pack.lost else "reporting again"))
+                    return
                 if args[1].lower() == "serial":
                     pack.serial = int(args[2], 0)
                     self._ok(quiet, "pack %s serial %d; B100 reads it within %gs"
