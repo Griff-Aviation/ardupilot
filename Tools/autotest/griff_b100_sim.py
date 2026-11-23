@@ -334,18 +334,41 @@ PACK_PUBLISH_HZ = 2.0           # batteryTimer(500)
 # The packs themselves are a plant model; none of this is B100 behaviour. Pack
 # voltage tops out at the 60 V that models/griff-60v.json gives the physics
 # battery, and follows a Li-ion rest-voltage curve (per cell, 4.20 V full)
-# scaled to it. Current follows the armed bit B100 already takes from the Cube
-# heartbeat: UART7 carries no throttle or load (the G60 tuning sets no MAV5_*
-# stream rates), so the packs cannot see how hard the aircraft is working.
+# scaled to it.
+#
+# Load, sag and capacity are fitted to a real flight log (CubeOrangePlus,
+# ~5 min mission, two packs). B100 can't see the load, but the plant can: the
+# sim reads SITL's throttle (VFR_HUD) and MOT_THST_HOVER over its own SERIAL5
+# link, purely as a plant input, and draws per pack
+#     PACK_HOVER_A * (throttle / MOT_THST_HOVER) ** PACK_THR_EXP,
+# which the log fits at 101 A and 1.36 (88-132 A per pack in flight). A slow
+# random wander stands in for wind and manoeuvring (the log's +-15 %). Without
+# throttle data the packs fall back to PACK_HOVER_A whenever armed.
+#
+# Sag is a series resistance plus one polarisation branch: the log drops
+# 2.9 V on the 132 A takeoff step (~22 mOhm) and recovers 16 mOhm worth within
+# 2 s of landing and ~20 mOhm by 15 s. The packs hold about 60 Ah each (16 %
+# of SoC for ~9.3 Ah drawn).
 PACK_FULL_V = 60.0
 PACK_CELL_OCV = ((0.0, 3.00), (5.0, 3.30), (10.0, 3.45), (20.0, 3.55),
                  (40.0, 3.65), (60.0, 3.78), (80.0, 3.95), (100.0, 4.20))
-PACK_R_OHM = 0.04               # sag under load, per pack
+PACK_R0_OHM = 0.016             # instant sag, per pack
+PACK_R1_OHM = 0.005             # polarisation, settles over PACK_R1_TAU_S
+PACK_R1_TAU_S = 10.0
 PACK_IDLE_A = 1.2               # avionics only, disarmed
-# SITL's hover draw (Frame refCurrent, ~29.3 A at 60 V), shared by two packs
-PACK_FLY_A = 14.6
-PACK_SPOOL_TAU_S = 1.5
-PACK_CAPACITY_AH = 10.0
+PACK_HOVER_A = 101.0            # per pack, at MOT_THST_HOVER
+PACK_THR_EXP = 1.36
+PACK_WANDER = 0.08              # 1-sigma load wander, fraction of the load
+PACK_WANDER_TAU_S = 8.0
+PACK_THROTTLE_STALE_S = 2.0     # no VFR_HUD for this long: armed = hover
+PACK_SPOOL_TAU_S = 0.8          # BMS current filter
+PACK_CAPACITY_AH = 60.0
+# The BMS reports discharge as negative amps (int16 on CAN), battery.cpp keeps
+# them in a uint16, and getBatteryStatus() multiplies by 100, which wraps back
+# to the same negative cA: the real log shows BAT.Curr down to -132 A. That
+# also leaves the autopilot's resistance estimate (BAT.VoltR/Res) at 0, since
+# it ignores non-positive current. --pack-current-positive flips it.
+PACK_CURRENT_SIGN = -1
 PACK_SOC_DEFAULT = (80.0, 60.0) # visibly different, so a mix-up shows in a GCS
 PACK_TEMP_TAU_S = 300.0
 # Nothing in either repo gives a real pack serial; these are the firmware doc's
@@ -663,6 +686,7 @@ class Pack:
         self.soc_pct = soc_pct
         self.capacity_ah = capacity_ah
         self.current_a = PACK_IDLE_A
+        self.polar_v = PACK_IDLE_A * PACK_R1_OHM    # polarisation branch
         self.temp_c = AMBIENT_C
         # the BMS itself: its identity (0x010) and its FETs (0x021 bytes 2-3)
         self.serial = serial
@@ -724,11 +748,13 @@ class Pack:
         return PACK_FULL_V * cell / PACK_CELL_OCV[-1][1]
 
     def voltage(self):
-        return max(0.0, self.rest_v() - self.current_a * PACK_R_OHM)
+        return max(0.0, self.rest_v() - self.current_a * PACK_R0_OHM - self.polar_v)
 
     def step(self, dt, load_a, flying):
         self.current_a = max(0.0, lag(self.current_a, load_a, dt, PACK_SPOOL_TAU_S)
                              + (random.uniform(-0.15, 0.15) if flying else 0.0))
+        self.polar_v = lag(self.polar_v, self.current_a * PACK_R1_OHM, dt,
+                           PACK_R1_TAU_S)
         used_pct = 100.0 * self.current_a * dt / 3600.0 / self.capacity_ah
         self.soc_pct = max(0.0, self.soc_pct - used_pct)
         self.temp_c = lag(self.temp_c, BATT_RUN_C if flying else AMBIENT_C,
@@ -765,7 +791,7 @@ def _battery_status_fields(index, pack):
         type=mav1.MAV_BATTERY_TYPE_LION,
         temperature=int(round(pack.temp_c * 100.0)),
         voltages=[int(round(pack.voltage() * 1000.0))] + [0] * 9,
-        current_battery=int(pack.current_a * 100.0),
+        current_battery=PACK_CURRENT_SIGN * int(round(pack.current_a * 100.0)),
         current_consumed=-1,
         energy_consumed=-1,
         battery_remaining=int(round(pack.soc_pct)),
@@ -879,6 +905,14 @@ class B100:
         self.hb_armed = False       # armed bit from the Cube heartbeat
         self.armed_forced = None    # console override for the armed bit
         self.can_lec = 0
+        # plant inputs for the pack load, read from SITL (not B100 data)
+        self.plant_throttle = None      # VFR_HUD.throttle, 0..1
+        self.plant_throttle_t = None    # sim time it arrived
+        self.plant_hover = None         # MOT_THST_HOVER
+        self.load_override = None       # console 'load <A>', per pack
+        self.load_spike = None          # console 'load <A> <s>': (A, until)
+        self.load_wander = 1.0
+        self.load_source = "disarmed"
 
         # UART7 / parser / CAN counters
         self.rx_bytes = 0
@@ -1305,20 +1339,49 @@ class B100:
 
     # ---------------------------------------------------- propulsion packs
 
+    def plant_load_a(self, dt):
+        """Per-pack draw the plant wants: a console spike or override, else
+        SITL's throttle against its hover throttle, else hover when armed."""
+        if self.load_spike is not None and self.t >= self.load_spike[1]:
+            self.load_spike = None
+        if self.load_spike is not None:
+            return self.load_spike[0], "load %g A spike (console)" % self.load_spike[0]
+        if self.load_override is not None:
+            return self.load_override, "load %g A (console)" % self.load_override
+        if not self.armed:
+            self.load_wander = 1.0
+            if self.plant_throttle is None or not self.plant_hover:
+                return PACK_IDLE_A, "disarmed; no throttle from SITL yet"
+            return PACK_IDLE_A, "disarmed; SITL hover throttle %.0f%%" % (
+                100.0 * self.plant_hover)
+        # Ornstein-Uhlenbeck wander around 1, for wind and manoeuvring
+        a = min(1.0, dt / PACK_WANDER_TAU_S)
+        self.load_wander += (-(self.load_wander - 1.0) * a
+                             + PACK_WANDER * math.sqrt(2.0 * a) * random.gauss(0.0, 1.0))
+        fresh = (self.plant_throttle is not None
+                 and self.t - self.plant_throttle_t < PACK_THROTTLE_STALE_S)
+        if fresh and self.plant_hover:
+            ratio = self.plant_throttle / self.plant_hover
+            load = PACK_HOVER_A * ratio ** PACK_THR_EXP * self.load_wander
+            return max(PACK_IDLE_A, load), "throttle %.0f%% / hover %.0f%%" % (
+                100.0 * self.plant_throttle, 100.0 * self.plant_hover)
+        return PACK_HOVER_A * self.load_wander, "armed, no throttle: hover"
+
     def _step_packs(self, dt):
-        """Draw the packs down. Armed is the only load signal B100 has, and
-        the packs share it by rest voltage, the fuller pack carrying more."""
-        flying = self.armed
-        total_a = PACK_FLY_A * len(self.packs) if flying else PACK_IDLE_A * len(self.packs)
+        """Draw the packs down. They share the load by rest voltage, the
+        fuller pack carrying more."""
+        per_pack, self.load_source = self.plant_load_a(dt)
+        flying = per_pack > PACK_IDLE_A
+        total_a = per_pack * len(self.packs)
         rest = [p.rest_v() for p in self.packs]
         for pack, v in zip(self.packs, rest):
             pack.step(dt, total_a * v / sum(rest), flying)
 
     def packs_summary(self):
-        return "packs: " + "  ".join(
-            "id%d %.2fV %.1fA %.1f%%%s" % (i + 1, p.voltage(), p.current_a, p.soc_pct,
-                                         (" (lost, zeroed)" if p.record_zeroed else " (lost)")
-                                         if p.lost else "")
+        return "packs (%s): " % self.load_source + "  ".join(
+            "id%d %.2fV (rest %.2fV) %.1fA %.1f%%%s"
+            % (i + 1, p.voltage(), p.rest_v(), p.current_a, p.soc_pct,
+               (" (lost, zeroed)" if p.record_zeroed else " (lost)") if p.lost else "")
             for i, p in enumerate(self.packs))
 
     # ------------------------------------------------------------ nav lights
@@ -1961,6 +2024,10 @@ HELP = """commands (one per line, or several separated by ';')
                             next 5 s discovery poll and BATSER goes out on change
   pack <1|2> lost|back      the pack's BMS goes silent / reports again; B100
                             keeps sending BATTERY_STATUS, zeroed after 5-10 s
+  load <A>|auto             hold each pack's draw at <A> (sag follows it, armed or
+                            not); 'auto' follows SITL's throttle again
+  load <A> <s>              a spike: <A> per pack for <s> seconds, then back
+  load                      print the packs and where their load comes from
   hyb <0-10> [reason]       pin HYBSTAT (and HYBREASON)
   tunnel                    hex-dump the two TUNNEL payloads as they go out
   force <FIELD> <value>     pin any published field, e.g. force CLAWSTAT -999
@@ -2098,6 +2165,22 @@ SCENARIOS = {
                    "nothing is arriving to carry it"),
             (12.0, "inject mav-stale 6"),
             (19.0, "say publication resumed"), (19.0, "status"),
+        ]),
+    "sag": (
+        "pack sag vs a low pack, for the GCS battery-voltage limits (52/49 V); "
+        "hover in SITL first, or 'load 101' to fake hover on the ground", [
+            (0.0, "say both packs to 58 %: rest ~53.7 V, ~51.6 V in the hover "
+                  "-- below 52 V on sag alone"),
+            (0.0, "pack 1 58"), (0.0, "pack 2 58"), (3.0, "load"),
+            (20.0, "say climb burst: 250 A per pack for 3 s, ~49.2 V raw"),
+            (20.0, "load 250 3"), (22.0, "load"), (26.0, "load"),
+            (35.0, "say pack 1 genuinely low, 30 %: rest ~51.3 V, ~49.2 V "
+                   "in the hover -- caution even with the sag taken out"),
+            (35.0, "pack 1 30"), (38.0, "load"),
+            (55.0, "say pack 1 nearly empty, 8 %: rest ~48 V, ~46 V in the "
+                   "hover -- red"),
+            (55.0, "pack 1 8"), (58.0, "load"),
+            (75.0, "say pack 1 back to 58 %"), (75.0, "pack 1 58"), (78.0, "load"),
         ]),
     "all-states": ("hold every HYBSTAT and HYBREASON in turn", _all_states_steps()),
     "b100-faults": (
@@ -2322,6 +2405,13 @@ class Console:
                     return
                 pack.soc_pct = max(0.0, min(100.0, float(args[1])))
                 self._ok(quiet, b.packs_summary())
+            elif cmd == "load":
+                if len(args) > 1:
+                    b.load_spike = (max(0.0, float(args[0])), b.t + float(args[1]))
+                elif args:
+                    b.load_override = (None if args[0].lower() == "auto"
+                                       else max(0.0, float(args[0])))
+                self._ok(quiet if args else False, b.packs_summary())
             elif cmd == "hyb":
                 b.forced["HYBSTAT"] = int(args[0])
                 if len(args) > 1:
@@ -2622,6 +2712,10 @@ def main():
     ap.add_argument("--pack-capacity", type=float, default=PACK_CAPACITY_AH,
                     help="capacity of each propulsion pack in Ah; sets how fast "
                          "SoC drains (default: %(default)s)")
+    ap.add_argument("--pack-current-positive", action="store_true",
+                    help="send discharge current as positive, as the MAVLink "
+                         "spec asks; the real B100 sends it negative, which "
+                         "leaves the autopilot's BAT.VoltR/Res at 0")
     ap.add_argument("--pack-serial", type=int, nargs=PACK_COUNT,
                     default=list(PACK_SERIAL_DEFAULT), metavar="N",
                     help="BMS serial numbers of packs 1 and 2, as BATSER packs "
@@ -2673,6 +2767,8 @@ def main():
                     help="seconds to keep retrying the connection before "
                          "giving up (default: %(default)s)")
     args = ap.parse_args()
+    global PACK_CURRENT_SIGN
+    PACK_CURRENT_SIGN = 1 if args.pack_current_positive else -1
 
     mav = connect_with_retry(args.connect, args.sysid, args.compid,
                              args.connect_timeout)
@@ -2731,6 +2827,37 @@ def main():
             mav.mav.tunnel_send(0, 0, payload_type, length,
                                 encode(snapshot, boot_ms))
 
+    def plant_input(msg):
+        """SITL data that only the pack model reads (throttle, hover
+        throttle), requested by request_plant_input(). Real B100 never asks
+        for it, so it stays out of the UART7 counters."""
+        if (msg.get_srcSystem() != B100_SYSID
+                or msg.get_srcComponent() != CUBE_COMPID):
+            return False
+        kind = msg.get_type()
+        if kind == "VFR_HUD":
+            b100.plant_throttle = msg.throttle / 100.0
+            b100.plant_throttle_t = b100.t
+            return True
+        if kind == "PARAM_VALUE" and msg.param_id == "MOT_THST_HOVER":
+            b100.plant_hover = msg.param_value
+            return True
+        return (kind == "COMMAND_ACK"
+                and msg.command == mav1.MAV_CMD_SET_MESSAGE_INTERVAL)
+
+    def request_plant_input():
+        """Ask SITL, on this link only, for VFR_HUD at 5 Hz (again whenever it
+        has gone stale, e.g. after an autopilot reboot) and MOT_THST_HOVER,
+        which the autopilot keeps learning in flight."""
+        if (b100.plant_throttle_t is None
+                or b100.t - b100.plant_throttle_t > PACK_THROTTLE_STALE_S):
+            mav.mav.command_long_send(B100_SYSID, CUBE_COMPID,
+                                      mav1.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                                      mav1.MAVLINK_MSG_ID_VFR_HUD, 200000,
+                                      0, 0, 0, 0, 0)
+        mav.mav.param_request_read_send(B100_SYSID, CUBE_COMPID,
+                                        b"MOT_THST_HOVER", -1)
+
     console = Console(b100, enabled=not args.no_console)
     for line in args.script:
         console.execute(line)
@@ -2740,7 +2867,7 @@ def main():
     prev = start
     boot_ms = 0
     due_1hz = due_can = due_ver = due_hyb = due_claw = due_hb = due_log = 0.0
-    due_tunnel = due_batt = 0.0
+    due_tunnel = due_batt = due_plant = 0.0
     # publish_battery_serial_telemetry_1hz()'s own memory
     batser_published, batser_last, batser_last_ms = False, 0, 0
 
@@ -2756,6 +2883,8 @@ def main():
             msg = mav.recv_match(blocking=False)
             if msg is None:
                 break
+            if plant_input(msg):
+                continue
             b100.note_packet(msg)
             if msg.get_type() != "COMMAND_LONG":
                 continue    # COMMAND_INT is a no-op on the real board
@@ -2773,6 +2902,10 @@ def main():
                       % (msg.command, msg.param1, msg.param2,
                          msg.get_srcSystem(), msg.get_srcComponent(),
                          mav1.enums["MAV_RESULT"][result].name))
+
+        if now >= due_plant:
+            due_plant = now + 5.0
+            request_plant_input()
 
         console.poll()
         if console.quit:

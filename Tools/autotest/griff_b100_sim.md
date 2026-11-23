@@ -93,7 +93,7 @@ the sim sends one `BATTERY_STATUS` per pack every 500 ms (2 Hz each) from
 | `id` | pack index + 1, so **1 and 2** |
 | `voltages[0]` | pack voltage, mV |
 | `voltages[1..9]`, `voltages_ext` | **0**, not `UINT16_MAX` as the MAVLink spec asks |
-| `current_battery` | cA |
+| `current_battery` | cA, **negative** while discharging, as the real B100 sends it (`--pack-current-positive` flips it) |
 | `battery_remaining` | SoC, % |
 | `temperature` | pack temperature, cdegC (the board passes the BMS `cellTemp` through; the BMS unit is unconfirmed) |
 | `current_consumed`, `energy_consumed` | -1 |
@@ -126,22 +126,37 @@ keep arriving. It republishes the pack with no voltage (`voltages[0]` =
 
 ### The packs (plant model, not B100 behaviour)
 
+Load, sag and capacity are fitted to a real flight log (two packs, ~5 min
+mission: 88-132 A per pack in flight, 56.4 V → 51.0 V at 75 → 60 %).
+
 - **SoC** starts at 80 % for pack 1 and 60 % for pack 2 (`--pack-soc 80 60`),
   so a GCS that mixes the two up shows it at once. It drains by counting
-  current against `--pack-capacity` (10 Ah per pack by default).
+  current against `--pack-capacity` (60 Ah per pack by default).
 - **Voltage** follows a Li-ion rest-voltage curve scaled so that 100 % is the
-  physics battery's 60 V, minus 0.04 Ω of sag per pack. 80 % is about 56.4 V
-  and 60 % about 54.0 V.
-- **Current** follows the armed bit from the Cube heartbeat. It is 1.2 A per
-  pack disarmed, and it rises over about 1.5 s to SITL's hover draw split
-  between the packs (~14.6 A each) once armed. The fuller pack carries a
-  little more. UART7 carries no throttle or load, so the packs can't tell
-  hovering from climbing. `arm on|off` on the console overrides the bit.
+  physics battery's 60 V. 80 % is about 56.4 V and 60 % about 54.0 V. Sag is
+  16 mΩ at once plus 5 mΩ of polarisation that settles over ~10 s, so a
+  hovering pack reads ~2.1 V under its rest voltage and recovers most of that
+  within 2 s of landing.
+- **Current** is 1.2 A per pack disarmed. Armed, it follows SITL's throttle:
+  101 A × (throttle / `MOT_THST_HOVER`)^1.36 per pack, with a slow ±8 %
+  wander for wind and manoeuvring. B100 never sees the load, so the sim reads
+  `VFR_HUD` and `MOT_THST_HOVER` from the autopilot over its own SERIAL5 link
+  as a plant input only; those messages stay out of the UART7 counters.
+  Without them it draws the hover current whenever armed. The fuller pack
+  carries a little more. `arm on|off` on the console overrides the armed bit.
 - **Temperature** rises from 15 °C toward 32 °C in flight, with a 5 min time
   constant.
 
-`pack <1|2> <soc%>` on the console sets a pack's charge, and `status` and `-v`
-show both packs. Hovering for 30 s takes each pack down by about 1.2 %.
+`pack <1|2> <soc%>` on the console sets a pack's charge, and `status`, `load`
+and `-v` show both packs with their rest voltage. Hovering for a minute takes
+each pack down by about 2.8 %.
+
+`load <A>` holds each pack's draw (armed or not), `load <A> <s>` is a spike
+that ends by itself, and `load auto` returns to the throttle. `scenario sag`
+walks through hover sag below 52 V on healthy packs, a 250 A burst, a pack that
+is genuinely low (caution) and one that is nearly empty (red), for checking
+a GCS's battery-voltage alerts. Hover first, or `load 101` to fake the hover
+on the ground.
 
 ### What the autopilot does with them
 
