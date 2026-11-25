@@ -49,3 +49,23 @@ BATT2_FS_CRT_ACT 0
 # (voltage / frame maxVoltage), so raising the battery alone multiplies thrust
 # and the aircraft climbs away. The frame model moves maxVoltage with it and
 # Frame::init then defaults SIM_BATT_VOLTAGE to 60 on its own.
+
+# Heading comes from the GPS, as on every Griff aircraft: one dual-antenna NMEA
+# receiver reports heading (HDT) and the EKF takes yaw from it (customer
+# aircraft C37: GPS1_TYPE 5, EK3_SRC1_YAW 2). The aircraft has one internal
+# compass (COMPASS_DEV_ID only, EXTERNAL 0), healthy but never used
+# (COMPASS_USE 0), so a GCS sees a present, healthy compass in SYS_STATUS while
+# GPS_RAW_INT.yaw is the heading. SITL keeps its first compass and drops the
+# rest; with none at all, ArduPilot reports an unhealthy compass.
+GPS1_TYPE        5
+SIM_GPS1_TYPE    5
+SIM_GPS1_HDG     1
+EK3_SRC1_YAW     2
+COMPASS_USE      0
+COMPASS_USE2     0
+COMPASS_USE3     0
+SIM_MAG2_DEVID   0
+SIM_MAG3_DEVID   0
+SIM_MAG4_DEVID   0
+SIM_MAG5_DEVID   0
+SIM_MAG6_DEVID   0
