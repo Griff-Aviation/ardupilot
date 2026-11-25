@@ -69,3 +69,8 @@ SIM_MAG3_DEVID   0
 SIM_MAG4_DEVID   0
 SIM_MAG5_DEVID   0
 SIM_MAG6_DEVID   0
+
+# Arming checks as on the aircraft (C37: ARMING_CHECK 1112 = logging, RC, INS,
+# GPS lock). No baro, compass or battery check, so arming does NOT wait for the
+# B100 battery monitors, whatever the battery note above says.
+ARMING_CHECK     1112
