@@ -130,9 +130,11 @@ how the COMMAND_LONGs reach us.
 import argparse
 import math
 import os
+import queue
 import random
 import select
 import sys
+import threading
 import time
 
 # COMMAND_ACK's target_system/target_component/progress fields are MAVLink 2
@@ -2284,28 +2286,50 @@ class Console:
         self.scenario = None        # (name, steps, next index, start time)
         self.quit = False
         self._pending = b""         # a partial line read from stdin
+        # Windows select() takes sockets only, so there a thread does the
+        # blocking reads and poll() takes what it has read; b"" is EOF.
+        self._chunks = None
+        if self.enabled and sys.platform == "win32":
+            self._chunks = queue.Queue()
+            threading.Thread(target=self._read_stdin, daemon=True).start()
         # what 'claw travel|timeout|announce default' goes back to
         self.defaults = {attr: getattr(b100, attr) for attr in
                          ("claw_travel_s", "payload_timeout_s", "claw_announce_s")}
 
     # ------------------------------------------------------------- input
 
+    def _read_stdin(self):
+        while True:
+            try:
+                chunk = os.read(sys.stdin.fileno(), 4096)
+            except (ValueError, OSError):
+                chunk = b""
+            self._chunks.put(chunk)
+            if not chunk:
+                return
+
     def poll(self):
         """Consume any complete line waiting on stdin."""
         if not self.enabled:
             return
-        try:
-            ready, _, _ = select.select([sys.stdin], [], [], 0)
-        except (ValueError, OSError):
-            self.enabled = False
-            return
-        if not ready:
-            return
-        # Read the descriptor, not sys.stdin: readline() would pull every
-        # waiting line into Python's buffer and hand back only the first, and
-        # select() never reports the rest, so two lines piped together ran
-        # one now and the other whenever more input happened to arrive.
-        chunk = os.read(sys.stdin.fileno(), 4096)
+        if self._chunks is not None:
+            try:
+                chunk = self._chunks.get_nowait()
+            except queue.Empty:
+                return
+        else:
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 0)
+            except (ValueError, OSError):
+                self.enabled = False
+                return
+            if not ready:
+                return
+            # Read the descriptor, not sys.stdin: readline() would pull every
+            # waiting line into Python's buffer and hand back only the first,
+            # and select() never reports the rest, so two lines piped together
+            # ran one now and the other whenever more input happened to arrive.
+            chunk = os.read(sys.stdin.fileno(), 4096)
         if not chunk:
             self.enabled = False    # EOF: piped input is exhausted
             chunk = b"\n" if self._pending else b""
