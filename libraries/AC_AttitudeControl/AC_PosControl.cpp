@@ -1333,20 +1333,21 @@ float AC_PosControl::get_bearing_to_target_rad() const
 /// System methods
 ///
 
-// Updates internal position and velocity estimates in the NED frame.
-// Falls back to vertical-only estimates if full NED data is unavailable.
-// When high_vibes is true, forces use of vertical fallback for velocity.
+// Updates internal position and velocity estimates in the NEU frame.
+// Updates NE and U position independently, retaining each last valid estimate.
+// Uses vertical velocity fallback if full velocity is unavailable or high_vibes is true.
 void AC_PosControl::update_estimates(bool high_vibes)
 {
-    Vector3p pos_estimate_ned_m;
-    if (!AP::ahrs().get_relative_position_NED_origin(pos_estimate_ned_m)) {
-        float posD;
-        if (AP::ahrs().get_relative_position_D_origin_float(posD)) {
-            pos_estimate_ned_m.z = posD;
-        }
+    // Update each position component only when its estimate is valid.
+    // A temporary loss of vertical validity must not overwrite NE or U with zero.
+    Vector2p pos_estimate_ne_m;
+    if (AP::ahrs().get_relative_position_NE_origin(pos_estimate_ne_m)) {
+        _pos_estimate_neu_cm.xy() = pos_estimate_ne_m * 100.0;
     }
-    _pos_estimate_neu_cm.xy() = pos_estimate_ned_m.xy() * 100.0;
-    _pos_estimate_neu_cm.z = -pos_estimate_ned_m.z * 100.0;
+    postype_t pos_estimate_d_m;
+    if (AP::ahrs().get_relative_position_D_origin(pos_estimate_d_m)) {
+        _pos_estimate_neu_cm.z = -pos_estimate_d_m * 100.0;
+    }
 
     Vector3f vel_estimate_ned_ms;
     if (!AP::ahrs().get_velocity_NED(vel_estimate_ned_ms) || high_vibes) {
