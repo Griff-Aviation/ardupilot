@@ -51,9 +51,9 @@ public:
     void set_dt_s(float dt) { _dt_s = dt; }
     float get_dt_s() const { return _dt_s; }
 
-    // Updates internal position and velocity estimates in the NED frame.
-    // Falls back to vertical-only estimates if full NED data is unavailable.
-    // When high_vibes is true, forces use of vertical fallback for velocity.
+    // Updates internal position and velocity estimates in the NEU frame.
+    // Updates NE and U position independently, retaining each last valid estimate.
+    // Uses vertical velocity fallback if full velocity is unavailable or high_vibes is true.
     void update_estimates(bool high_vibes = false);
 
     /// get_shaping_jerk_NE_cmsss - gets the jerk limit of the ne kinematic path generation in cm/s/s/s
