@@ -1573,11 +1573,16 @@ void AC_PosControl::handle_ekf_NE_reset()
         // ToDo: move EKF steps into the offsets for modes setting absolute position and velocity
         // for this we need some sort of switch to select what type of EKF handling we want to use
 
-        // To zero real position shift during relative position modes like Loiter, PosHold, Guided velocity and accleration control.
-        _pos_target_neu_cm.xy() = _pos_estimate_neu_cm.xy() + _p_pos_ne.get_error().topostype();
-        _pos_desired_neu_cm.xy() = _pos_target_neu_cm.xy() - _pos_offset_neu_cm.xy();
-        _vel_target_neu_cms.xy() = _vel_estimate_neu_cms.xy() + _pid_vel_ne.get_error();
-        _vel_desired_neu_cms.xy() = _vel_target_neu_cms.xy() - _vel_offset_neu_cms.xy();
+        // Shift the targets to preserve the stored position and filtered velocity errors.
+        const Vector2p delta_pos_estimate_ne_cm = _p_pos_ne.get_error().topostype() - (_pos_target_neu_cm.xy() - _pos_estimate_neu_cm.xy());
+        const Vector2f delta_vel_estimate_ne_cms = _pid_vel_ne.get_error() - (_vel_target_neu_cms.xy() - _vel_estimate_neu_cms.xy());
+        _pos_target_neu_cm.xy() += delta_pos_estimate_ne_cm;
+        _vel_target_neu_cms.xy() += delta_vel_estimate_ne_cms;
+
+        // Apply the same adjustment to the existing desired trajectory. The position
+        // correction is already included in the total velocity target.
+        _pos_desired_neu_cm.xy() += delta_pos_estimate_ne_cm;
+        _vel_desired_neu_cms.xy() += delta_vel_estimate_ne_cms;
 
         _ekf_ne_reset_ms = reset_ms;
     }
@@ -1601,11 +1606,16 @@ void AC_PosControl::handle_ekf_U_reset()
         // ToDo: move EKF steps into the offsets for modes setting absolute position and velocity
         // for this we need some sort of switch to select what type of EKF handling we want to use
 
-        // To zero real position shift during relative position modes like Loiter, PosHold, Guided velocity and accleration control.
-        _pos_target_neu_cm.z = _pos_estimate_neu_cm.z + _p_pos_u.get_error();
-        _pos_desired_neu_cm.z = _pos_target_neu_cm.z - (_pos_offset_neu_cm.z + _pos_terrain_u_cm);
-        _vel_target_neu_cms.z = _vel_estimate_neu_cms.z + _pid_vel_u.get_error();
-        _vel_desired_neu_cms.z = _vel_target_neu_cms.z - (_vel_offset_neu_cms.z + _vel_terrain_u_cms);
+        // Shift the targets to preserve the stored position and filtered velocity errors.
+        const postype_t delta_pos_estimate_u_cm = _p_pos_u.get_error() - (_pos_target_neu_cm.z - _pos_estimate_neu_cm.z);
+        const float delta_vel_estimate_u_cms = _pid_vel_u.get_error() - (_vel_target_neu_cms.z - _vel_estimate_neu_cms.z);
+        _pos_target_neu_cm.z += delta_pos_estimate_u_cm;
+        _vel_target_neu_cms.z += delta_vel_estimate_u_cms;
+
+        // Apply the same adjustment to the existing desired trajectory. The position
+        // correction is already included in the total velocity target.
+        _pos_desired_neu_cm.z += delta_pos_estimate_u_cm;
+        _vel_desired_neu_cms.z += delta_vel_estimate_u_cms;
 
         _ekf_u_reset_ms = reset_ms;
     }
