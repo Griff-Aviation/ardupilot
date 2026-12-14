@@ -3816,6 +3816,108 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         # self.MotorFail_test_frame('hexa', 6, frame_class=2)
         # self.MotorFail_test_frame('y6', 6, frame_class=5)
 
+    def MotorLossFast(self):
+        '''MOT_LOSS_FAST (twin test only): off leaves motor-loss handling unchanged; on engages within 0.3 s of a motor stop'''
+        # octa-quad X, the C46 frame (FRAME_CLASS 4, FRAME_TYPE 1)
+        self.set_parameters({
+            'FRAME_CLASS': 4,
+            'FRAME_TYPE': 1,
+            # SITL reports ESC rpm only when SIM_VIB_MOT_MAX is set (rpm = command * SIM_VIB_MOT_MAX * 60)
+            'SIM_VIB_MOT_MAX': 150,
+        })
+        self.customise_SITL_commandline([], model='octa-quad')
+        fail_servo = 0
+        cases = [
+            ('off', {'MOT_LOSS_FAST': 0}),
+            ('on-esc', {'MOT_LOSS_FAST': 1, 'MOT_LOSS_RATE': 0}),
+            # the stock SITL octa-quad has thrust margin: after the stop the rate error is ~60 deg/s and the stopped
+            # motor only reaches ~0.63 thrust at 0.15 s (~0.8 peak), never the default 0.95 saturation, so the
+            # rate-only case lowers MOT_LOSS_SAT and MOT_LOSS_TIME to exercise the detector here
+            ('on-rate', {'MOT_LOSS_FAST': 1, 'MOT_LOSS_RPM': 0, 'MOT_LOSS_RATE': 30, 'MOT_LOSS_SAT': 0.6, 'MOT_LOSS_TIME': 0.1}),
+        ]
+        results = {}
+        for (name, params) in cases:
+            results[name] = self.MotorLossFast_run(name, params, fail_servo)
+        for (name, r) in results.items():
+            self.progress("MotorLossFast %s: %s" % (name, str(r)))
+
+        off = results['off']
+        if off['fast_dt'] is not None or off['motb_fast']:
+            raise NotAchievedException("MOT_LOSS_FAST=0 engaged fast motor-loss mode: %s" % str(off))
+        for name in ('on-esc', 'on-rate'):
+            r = results[name]
+            if r['fast_dt'] is None:
+                raise NotAchievedException("%s: fast motor-loss mode never engaged" % name)
+            if r['fast_dt'] > 0.3:
+                raise NotAchievedException("%s: engaged %.3f s after the stop (> 0.3 s)" % (name, r['fast_dt']))
+            if r['fast_motor'] != fail_servo + 1:
+                raise NotAchievedException("%s: marked motor %s, stopped motor %u" % (name, r['fast_motor'], fail_servo + 1))
+            if not r['motb_fast']:
+                raise NotAchievedException("%s: MOTB.FailFlags bit 2 never set" % name)
+
+    def MotorLossFast_run(self, name, params, fail_servo, hover_s=5, hold_s=8):
+        '''fly one LOITER hover, stop motor fail_servo+1 and return detection times from the onboard log'''
+        self.set_parameters({'SIM_ENGINE_FAIL': 0, 'SIM_ENGINE_MUL': 0})
+        self.set_parameters(params)
+        self.takeoff(25, mode="LOITER")
+        self.delay_sim_time(hover_s)
+        self.progress("MotorLossFast %s: stopping motor %u" % (name, fail_servo + 1))
+        self.set_parameter('SIM_ENGINE_FAIL', 1 << fail_servo)
+        self.delay_sim_time(hold_s)
+        alt_after = self.get_altitude(relative=True)
+        self.set_parameter('SIM_ENGINE_FAIL', 0)
+        self.change_mode('LAND')
+        self.wait_disarmed(timeout=120)
+
+        # one onboard log can span several runs: use this run's stop (the last SIM_ENGINE_FAIL set) and events after it
+        dfreader = self.dfreader_for_current_onboard_log()
+        t_fail = None
+        fast_msgs = []
+        classic_msgs = []
+        motb_fast_times = []
+        rate_err_peak = 0.0  # deg/s, first 1 s after the stop
+        pwm_peak = 0
+        while True:
+            m = dfreader.recv_match(type=['PARM', 'MSG', 'MOTB', 'RATE', 'RCOU'])
+            if m is None:
+                break
+            t = m.TimeUS * 1.0e-6
+            mtype = m.get_type()
+            if mtype == 'PARM':
+                if m.Name == 'SIM_ENGINE_FAIL' and m.Value > 0:
+                    t_fail = t
+                    rate_err_peak = 0.0
+                    pwm_peak = 0
+            elif mtype == 'MSG':
+                if m.Message.startswith('Motor loss (fast)'):
+                    fast_msgs.append((t, int(m.Message.split('motor ')[1].split(',')[0])))
+                if m.Message.startswith('Potential Thrust Loss'):
+                    classic_msgs.append(t)
+            elif mtype == 'MOTB':
+                if int(m.FailFlags) & 4:
+                    motb_fast_times.append(t)
+            elif mtype == 'RATE' and t_fail is not None and t_fail <= t < t_fail + 1.0:
+                rate_err_peak = max(rate_err_peak, math.hypot(m.RDes - m.R, m.PDes - m.P))
+            elif mtype == 'RCOU' and t_fail is not None and t_fail <= t < t_fail + 1.0:
+                pwm_peak = max(pwm_peak, max([getattr(m, 'C%u' % i) for i in range(1, 9)]))
+        if t_fail is None:
+            raise NotAchievedException("%s: no PARM record of SIM_ENGINE_FAIL in the log" % name)
+        fast = [f for f in fast_msgs if f[0] >= t_fail]
+        classic = [c for c in classic_msgs if c >= t_fail]
+        t_fast = fast[0][0] if len(fast) else None
+        fast_motor = fast[0][1] if len(fast) else None
+        t_classic = classic[0] if len(classic) else None
+        motb_fast = any(t >= t_fail for t in motb_fast_times)
+        return {
+            'fast_dt': None if t_fast is None else t_fast - t_fail,
+            'fast_motor': fast_motor,
+            'classic_dt': None if t_classic is None else t_classic - t_fail,
+            'motb_fast': motb_fast,
+            'alt_after_hold_m': alt_after,
+            'rate_err_peak_dps': rate_err_peak,
+            'pwm_peak': pwm_peak,
+        }
+
     def MotorFail_test_frame(self, model, servo_count, frame_class, fail_servo=0, fail_mul=0.0, holdtime=30):
         self.set_parameters({
             'FRAME_CLASS': frame_class,
@@ -12345,6 +12447,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
              self.OpticalFlowLimits,
              self.OpticalFlowCalibration,
              self.MotorFail,
+             self.MotorLossFast,
              self.ModeFlip,
              self.CopterMission,
              self.TakeoffAlt,
