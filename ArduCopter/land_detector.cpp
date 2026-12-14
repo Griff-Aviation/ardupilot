@@ -28,6 +28,9 @@ void Copter::update_land_and_crash_detectors()
 #endif
 
     crash_check();
+#if FRAME_CONFIG != HELI_FRAME
+    motor_loss_fast_check();
+#endif
     thrust_loss_check();
     yaw_imbalance_check();
 }
