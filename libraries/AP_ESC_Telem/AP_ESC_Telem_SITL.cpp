@@ -28,6 +28,36 @@ AP_ESC_Telem_SITL::AP_ESC_Telem_SITL()
 {
 }
 
+#if HAL_WITH_ESC_TELEM
+// a random value in [lo, hi]
+static float rand_between(float lo, float hi)
+{
+    return lo + (hi - lo) * 0.5f * (rand_float() + 1.0f);
+}
+
+float AP_ESC_Telem_SITL::update_temperature(uint8_t esc, uint32_t now_ms)
+{
+    if (esc >= ARRAY_SIZE(esc_temp)) {
+        return 0.5f * (temp_min_c + temp_max_c);
+    }
+    auto &e = esc_temp[esc];
+    if (e.last_ms == 0) {
+        e.temp_c = rand_between(temp_min_c, temp_max_c);
+        e.target_c = e.temp_c;
+        e.next_target_ms = now_ms;
+        e.last_ms = now_ms;
+    }
+    if (now_ms >= e.next_target_ms) {
+        e.target_c = rand_between(temp_min_c, temp_max_c);
+        e.next_target_ms = now_ms + uint32_t(rand_between(5000, 15000));
+    }
+    const float dt = (now_ms - e.last_ms) * 0.001f;
+    e.last_ms = now_ms;
+    e.temp_c += (e.target_c - e.temp_c) * MIN(dt / temp_tau_s, 1.0f);
+    return e.temp_c;
+}
+#endif
+
 void AP_ESC_Telem_SITL::update()
 {
     SITL::SIM* sitl = AP::sitl();
@@ -67,7 +97,7 @@ void AP_ESC_Telem_SITL::update()
 
         // some fake values so that is_telemetry_active() returns true
         TelemetryData t {
-            .temperature_cdeg = 3200,
+            .temperature_cdeg = int16_t(update_temperature(motor, AP_HAL::millis()) * 100),
             .voltage = 16.8f,
             .current = 0.8f,
             .consumption_mah = 1.0f,
