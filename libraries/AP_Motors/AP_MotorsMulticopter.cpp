@@ -357,7 +357,10 @@ void AP_MotorsMulticopter::output_min()
 // collective load-drop limit (MOT_DROP_TIME): true while it may act this loop
 bool AP_MotorsMulticopter::load_drop_active() const
 {
-    if (!is_positive(_drop_time.get()) || !armed() || _spool_state != SpoolState::THROTTLE_UNLIMITED) {
+    // flying, or spooling down from flight (a pilot's zero-throttle slam in STABILIZE asks for ground idle: the spool-down
+    // would otherwise take the collective to zero in MOT_SPOOL_TIM_DN regardless of this limit)
+    if (!is_positive(_drop_time.get()) || !armed() ||
+        (_spool_state != SpoolState::THROTTLE_UNLIMITED && _spool_state != SpoolState::SPOOLING_DOWN)) {
         return false;
     }
     return _drop_gen.get() != 1 || _drop_gen_running;
@@ -773,6 +776,10 @@ void AP_MotorsMulticopter::output_logic()
         const float spool_time = _spool_down_time > minimum_spool_time ? _spool_down_time : _spool_up_time;
         const float spool_step = _dt_s / spool_time;
         _throttle_thrust_max -= spool_step;
+        // the load-drop limit holds the ceiling at the limited collective: ground idle only once the limit lets go
+        if (load_drop_active()) {
+            _throttle_thrust_max = MAX(_throttle_thrust_max, _drop_last_thr);
+        }
 
         // constrain ramp value and update mode
         if (_throttle_thrust_max <= 0.0f) {
