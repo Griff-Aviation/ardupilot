@@ -1,4 +1,8 @@
 #include "Copter.h"
+#include <AP_Generator/AP_Generator_config.h>
+#if AP_GENERATOR_ENABLED
+#include <AP_Generator/AP_Generator.h>
+#endif
 
 #define ARM_DELAY               20  // called at 10hz so 2 seconds
 #define DISARM_DELAY            20  // called at 10hz so 2 seconds
@@ -76,6 +80,14 @@ void Copter::motors_output(bool full_push)
     if (ap.in_arming_delay && (!motors->armed() || millis()-arm_time_ms > ARMING_DELAY_SEC*1.0e3f || flightmode->mode_number() == Mode::Number::THROW)) {
         ap.in_arming_delay = false;
     }
+
+#if AP_GENERATOR_ENABLED
+    // collective load-drop limit gate (MOT_DROP_GEN 1): open only while the generator reports it is running
+    if (motors->load_drop_gated_by_generator()) {
+        const AP_Generator *gen = AP::generator();
+        motors->set_generator_running(gen != nullptr && gen->healthy() && gen->get_rpm() >= motors->load_drop_generator_rpm());
+    }
+#endif
 
     // output any servo channels
     SRV_Channels::calc_pwm();

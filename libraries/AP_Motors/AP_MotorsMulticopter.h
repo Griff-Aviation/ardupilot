@@ -45,6 +45,12 @@ public:
 
     // update estimated throttle required to hover
     void                update_throttle_hover(float dt);
+    // collective load-drop limit (MOT_DROP_*): the vehicle tells the motors whether the generator is running
+    void                set_generator_running(bool running) { _drop_gen_running = running; }
+    bool                load_drop_gated_by_generator() const { return _drop_gen.get() == 1; }
+    uint16_t            load_drop_generator_rpm() const { return (uint16_t)MAX(_drop_gen_rpm.get(), 1); }
+    bool                load_drop_limiting() const { return _drop_limiting; }
+
     virtual float       get_throttle_hover() const override { return constrain_float(_throttle_hover, AP_MOTORS_THST_HOVER_MIN, AP_MOTORS_THST_HOVER_MAX); }
 
     // passes throttle directly to all motors for ESC calibration.
@@ -114,6 +120,13 @@ public:
 
 protected:
 
+    // collective load-drop limit: hold the collective's fall to at most 1/MOT_DROP_TIME per second
+    float               apply_load_drop_limit(float thr);
+    bool                load_drop_active() const;
+    float               _drop_last_thr;         // collective after the limit on the previous loop
+    bool                _drop_limiting;         // the limit is holding the collective above its demand this loop
+    bool                _drop_gen_running;      // set by the vehicle (gate 1)
+
     // run spool logic
     void                output_logic();
 
@@ -161,6 +174,9 @@ protected:
     AP_Int16            _yaw_headroom;          // yaw control is given at least this pwm range
     AP_Float            _slew_up_time;          // throttle increase slew limitting
     AP_Float            _slew_dn_time;          // throttle decrease slew limitting
+    AP_Float            _drop_time;             // collective load-drop limit: least time for the collective to fall from 1 to 0 (0 = off)
+    AP_Int8             _drop_gen;              // collective load-drop limit gate: 0 = always, 1 = only while the generator runs
+    AP_Int16            _drop_gen_rpm;          // generator speed at or above which it counts as running (gate 1)
     AP_Float            _safe_time;             // Time for the esc when transitioning between zero pwm to minimum
     AP_Float            _spin_arm;              // throttle out ratio which produces the armed spin rate.  (i.e. 0 ~ 1 ) of the full throttle range
     AP_Float            _batt_current_max;      // current over which maximum throttle is limited
