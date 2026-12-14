@@ -65,6 +65,9 @@ public:
     // return number of motor that has failed.  Should only be called if get_thrust_boost() returns true
     uint8_t             get_lost_motor() const override { return _motor_lost_index; }
 
+    // put the mixer into motor-loss mode at once with motor_index marked lost (MOT_LOSS_FAST)
+    bool                set_motor_loss_fast(uint8_t motor_index) override;
+
     // return the roll factor of any motor, this is used for tilt rotors and tail sitters
     // using copter motors for forward flight
     float               get_roll_factor(uint8_t i) override { return _roll_factor[i]; }

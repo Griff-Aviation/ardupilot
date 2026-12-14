@@ -324,6 +324,11 @@ void AP_MotorsMatrix::output_armed_stabilizing()
         }
     }
 
+    // fast motor-loss mode: keep at most MOT_LOSS_YAW of yaw so the remaining motors' headroom goes to roll, pitch and lift
+    if (_motor_loss_fast) {
+        yaw_allowed = MIN(yaw_allowed, MAX(_loss_yaw.get(), 0.0f));
+    }
+
     if (fabsf(yaw_thrust) > yaw_allowed) {
         // not all commanded yaw can be used
         yaw_thrust = constrain_float(yaw_thrust, -yaw_allowed, yaw_allowed);
@@ -454,9 +459,28 @@ void AP_MotorsMatrix::check_for_failed_motor(float throttle_thrust_best_plus_adj
     }
 
     // check to see if thrust boost is using more throttle than _throttle_thrust_max
-    if ((_throttle_thrust_max * thr_lin.get_compensation_gain() > throttle_thrust_best_plus_adj) && (rpyt_high < 0.9f) && _thrust_balanced) {
+    // fast motor-loss mode stays latched until spool-down or disarm
+    if (!_motor_loss_fast && (_throttle_thrust_max * thr_lin.get_compensation_gain() > throttle_thrust_best_plus_adj) && (rpyt_high < 0.9f) && _thrust_balanced) {
         _thrust_boost = false;
     }
+}
+
+// set_motor_loss_fast - put the mixer into motor-loss mode at once (MOT_LOSS_FAST)
+//   marks motor_index (0-based) as lost and applies the full thrust-boost mixing without the usual ramp;
+//   the mode latches until the motors spool down or disarm. Twin test only.
+bool AP_MotorsMatrix::set_motor_loss_fast(uint8_t motor_index)
+{
+    if (!loss_fast_enabled() || motor_index >= AP_MOTORS_MAX_NUM_MOTORS || !motor_enabled[motor_index]) {
+        return false;
+    }
+    if (_spool_state != SpoolState::THROTTLE_UNLIMITED) {
+        return false;
+    }
+    _motor_lost_index = motor_index;
+    _thrust_boost = true;
+    _thrust_boost_ratio = 1.0f;
+    _motor_loss_fast = true;
+    return true;
 }
 
 // output_test_seq - spin a motor at the pwm value specified

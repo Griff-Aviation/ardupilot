@@ -231,6 +231,63 @@ const AP_Param::GroupInfo AP_MotorsMulticopter::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("SPOOL_TIM_DN", 44, AP_MotorsMulticopter, _spool_down_time, 0),
 
+    // @Param: LOSS_FAST
+    // @DisplayName: Immediate motor-loss mixing (TWIN TEST ONLY)
+    // @Description: Enables a fast motor-loss detector. On a detection the mixer goes into motor-loss mode at once: the lost motor is excluded from output scaling (thrust boost at full ratio), and yaw authority is limited to MOT_LOSS_YAW so the remaining motors keep roll, pitch and lift. The mode latches until the motors spool down or disarm. 0 leaves behaviour unchanged. Not for flight.
+    // @Values: 0:Disabled,1:Enabled
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_FAST", 45, AP_MotorsMulticopter, _loss_fast, 0),
+
+    // @Param: LOSS_TIME
+    // @DisplayName: Fast motor-loss detection time
+    // @Description: Time a fast motor-loss condition must hold, on the same motor, before motor-loss mode engages. Only used when MOT_LOSS_FAST is 1.
+    // @Range: 0.02 1
+    // @Units: s
+    // @Increment: 0.01
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_TIME", 46, AP_MotorsMulticopter, _loss_time, 0.15),
+
+    // @Param: LOSS_RPM
+    // @DisplayName: Fast motor-loss ESC rpm ratio
+    // @Description: ESC telemetry detector: a motor counts as lost when its rpm falls below this fraction of the mean rpm of the other motors while its thrust command is at least MOT_LOSS_CMD. 0 disables the ESC telemetry detector. Only used when MOT_LOSS_FAST is 1.
+    // @Range: 0 0.9
+    // @Increment: 0.05
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_RPM", 47, AP_MotorsMulticopter, _loss_rpm_ratio, 0.5),
+
+    // @Param: LOSS_CMD
+    // @DisplayName: Fast motor-loss minimum command
+    // @Description: ESC telemetry detector: minimum thrust command (0 to 1) on a motor before its rpm is checked. Only used when MOT_LOSS_FAST is 1.
+    // @Range: 0 1
+    // @Increment: 0.05
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_CMD", 48, AP_MotorsMulticopter, _loss_cmd, 0.3),
+
+    // @Param: LOSS_RATE
+    // @DisplayName: Fast motor-loss rate error
+    // @Description: Rate detector: roll/pitch body-rate error (target minus gyro) above this value, together with one motor at or above MOT_LOSS_SAT, marks that motor as lost. 0 disables the rate detector. Only used when MOT_LOSS_FAST is 1.
+    // @Range: 0 360
+    // @Units: deg/s
+    // @Increment: 5
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_RATE", 49, AP_MotorsMulticopter, _loss_rate_dps, 60),
+
+    // @Param: LOSS_SAT
+    // @DisplayName: Fast motor-loss saturation level
+    // @Description: Rate detector: thrust command (0 to 1) at or above which the highest motor counts as saturated. Only used when MOT_LOSS_FAST is 1.
+    // @Range: 0.5 1
+    // @Increment: 0.01
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_SAT", 50, AP_MotorsMulticopter, _loss_sat, 0.95),
+
+    // @Param: LOSS_YAW
+    // @DisplayName: Yaw authority in fast motor-loss mode
+    // @Description: Largest yaw output (0 to 1 of the output range) kept once fast motor-loss mode engages. 0 releases yaw entirely so all headroom goes to roll, pitch and lift. Only used when MOT_LOSS_FAST is 1.
+    // @Range: 0 0.5
+    // @Increment: 0.01
+    // @User: Advanced
+    AP_GROUPINFO("LOSS_YAW", 51, AP_MotorsMulticopter, _loss_yaw, 0),
+
     AP_GROUPEND
 };
 
@@ -396,7 +453,7 @@ void AP_MotorsMulticopter::Log_Write()
         th_limit        : _throttle_limit,
         th_average_max  : _throttle_avg_max,
         th_out          : _throttle_out,
-        mot_fail_flags  : (uint8_t)(_thrust_boost | (_thrust_balanced << 1U)),
+        mot_fail_flags  : (uint8_t)(_thrust_boost | (_thrust_balanced << 1U) | (_motor_loss_fast << 2U)),
     };
     AP::logger().WriteBlock(&pkt_mot, sizeof(pkt_mot));
 }
@@ -555,6 +612,7 @@ void AP_MotorsMulticopter::output_logic()
 
         // initialise motor failure variables
         _thrust_boost = false;
+        _motor_loss_fast = false;
         _thrust_boost_ratio = 0.0f;
         break;
 
@@ -612,6 +670,7 @@ void AP_MotorsMulticopter::output_logic()
 
         // initialise motor failure variables
         _thrust_boost = false;
+        _motor_loss_fast = false;
         _thrust_boost_ratio = 0.0f;
         break;
     }
@@ -647,6 +706,7 @@ void AP_MotorsMulticopter::output_logic()
 
         // initialise motor failure variables
         _thrust_boost = false;
+        _motor_loss_fast = false;
         _thrust_boost_ratio = MAX(0.0, _thrust_boost_ratio - spool_step);
         break;
     }
@@ -673,7 +733,10 @@ void AP_MotorsMulticopter::output_logic()
         _spin_up_ratio = 1.0f;
         _throttle_thrust_max = get_current_limit_max_throttle();
 
-        if (_thrust_boost && !_thrust_balanced) {
+        if (_motor_loss_fast) {
+            // fast motor-loss mode: full motor-loss mixing at once, no ramp
+            _thrust_boost_ratio = 1.0f;
+        } else if (_thrust_boost && !_thrust_balanced) {
             _thrust_boost_ratio = MIN(1.0, _thrust_boost_ratio + spool_step);
         } else {
             _thrust_boost_ratio = MAX(0.0, _thrust_boost_ratio - spool_step);

@@ -102,6 +102,18 @@ public:
     // Run arming checks
     bool arming_checks(size_t buflen, char *buffer) const override;
 
+    // fast motor-loss handling (MOT_LOSS_*). Twin test only, off by default.
+    bool                loss_fast_enabled() const { return _loss_fast.get() == 1; }
+    float               loss_time_s() const { return _loss_time.get(); }
+    float               loss_rpm_ratio() const { return _loss_rpm_ratio.get(); }
+    float               loss_cmd() const { return _loss_cmd.get(); }
+    float               loss_rate_dps() const { return _loss_rate_dps.get(); }
+    float               loss_sat() const { return _loss_sat.get(); }
+    // put the mixer into motor-loss mode at once with motor_index (0-based) marked lost; returns true if accepted
+    virtual bool        set_motor_loss_fast(uint8_t motor_index) { return false; }
+    // true once fast motor-loss mode has engaged (latched until spool-down or disarm); readable from Lua
+    bool                get_motor_loss_fast() const { return _motor_loss_fast; }
+
     // Getters for AP_Motors example, not used by vehicles
     float get_throttle_avg_max() const;
     int16_t get_yaw_headroom() const;
@@ -173,6 +185,16 @@ protected:
 
     // Maximum lean angle of yaw servo in degrees. This is specific to tricopter
     AP_Float            _yaw_servo_angle_max_deg;
+
+    // fast motor-loss parameters (MOT_LOSS_*)
+    AP_Int8             _loss_fast;             // 1 enables the fast motor-loss detector and mixing
+    AP_Float            _loss_time;             // detection time (s)
+    AP_Float            _loss_rpm_ratio;        // ESC rpm / mean of the others below this = lost (0 disables)
+    AP_Float            _loss_cmd;              // minimum thrust command for the ESC rpm check
+    AP_Float            _loss_rate_dps;         // roll/pitch rate error for the rate detector (0 disables)
+    AP_Float            _loss_sat;              // thrust command counted as saturated
+    AP_Float            _loss_yaw;              // yaw output kept in fast motor-loss mode (0 = release yaw)
+    bool                _motor_loss_fast = false; // true while fast motor-loss mode is latched
 
     // time to spool motors to min throttle
     AP_Float            _spool_up_time;
