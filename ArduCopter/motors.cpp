@@ -1,6 +1,6 @@
 #include "Copter.h"
 #include <AP_Generator/AP_Generator_config.h>
-#if AP_GENERATOR_ENABLED
+#if HAL_GENERATOR_ENABLED
 #include <AP_Generator/AP_Generator.h>
 #endif
 
@@ -81,7 +81,7 @@ void Copter::motors_output(bool full_push)
         ap.in_arming_delay = false;
     }
 
-#if AP_GENERATOR_ENABLED
+#if HAL_GENERATOR_ENABLED
     // collective load-drop limit gate (MOT_DROP_GEN 1): open only while the generator reports it is running
     if (motors->load_drop_gated_by_generator()) {
         const AP_Generator *gen = AP::generator();

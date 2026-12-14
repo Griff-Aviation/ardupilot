@@ -233,7 +233,7 @@ const AP_Param::GroupInfo AP_MotorsMulticopter::var_info[] = {
 
     // @Param: DROP_TIME
     // @DisplayName: Collective load-drop limit time
-    // @Description: Least time for the collective (throttle) to fall from full to zero while flying (spool state throttle unlimited). It slows only the collective: roll, pitch and yaw mixing keep their full range, and while the limit holds the collective above its demand the throttle is reported as at its lower limit so the altitude controller does not wind up. Meant for series-hybrid aircraft whose generator cannot shed load as fast as the motors drop it (bus over-voltage). The aircraft keeps more thrust for up to this time after a fast throttle cut, so it climbs; keep the time short and pair it with a fast generator-side foldback. 0 disables it.
+    // @Description: Least time for the electrical load of the collective to fall from full to zero while flying (spool state throttle unlimited). The load is estimated as throttle^MOT_DROP_EXP (motor current rises faster than throttle), so the limit holds the load to a constant fall rate and lets the throttle fall faster once the load is small. It slows only the collective: roll, pitch and yaw mixing keep their full range, and while the limit holds the collective above its demand the throttle is reported as at its lower limit so the altitude controller does not wind up. Meant for series-hybrid aircraft whose generator cannot shed load as fast as the motors drop it (bus over-voltage). The aircraft keeps more thrust for part of this time after a fast throttle cut, so it climbs; keep the time short and pair it with a fast generator-side foldback. 0 disables it.
     // @Range: 0 5
     // @Units: s
     // @Increment: 0.05
@@ -254,6 +254,14 @@ const AP_Param::GroupInfo AP_MotorsMulticopter::var_info[] = {
     // @Units: RPM
     // @User: Advanced
     AP_GROUPINFO("DROP_GRPM", 54, AP_MotorsMulticopter, _drop_gen_rpm, 1000),
+
+    // @Param: DROP_EXP
+    // @DisplayName: Collective load-drop limit load exponent
+    // @Description: The load the limit acts on is estimated as throttle raised to this power: 1 limits the throttle itself; about 1.5 follows motor current (thrust ~ throttle^2 at a fixed voltage, power ~ thrust^1.5).
+    // @Range: 1 3
+    // @Increment: 0.1
+    // @User: Advanced
+    AP_GROUPINFO("DROP_EXP", 55, AP_MotorsMulticopter, _drop_exp, 1.5),
 
     AP_GROUPEND
 };
@@ -355,15 +363,20 @@ bool AP_MotorsMulticopter::load_drop_active() const
     return _drop_gen.get() != 1 || _drop_gen_running;
 }
 
-// hold the collective's fall to at most 1/MOT_DROP_TIME per second; a rise is never limited
+// hold the fall of the collective's load (throttle^MOT_DROP_EXP, 0..1) to at most 1/MOT_DROP_TIME per second; a rise is
+// never limited
 float AP_MotorsMulticopter::apply_load_drop_limit(float thr)
 {
     _drop_limiting = false;
     if (load_drop_active() && is_positive(_dt_s)) {
-        const float floor_thr = _drop_last_thr - _dt_s / _drop_time.get();
-        if (thr < floor_thr) {
-            thr = floor_thr;
-            _drop_limiting = true;
+        const float e = constrain_float(_drop_exp.get(), 1.0f, 3.0f);
+        const float floor_load = powf(MAX(_drop_last_thr, 0.0f), e) - _dt_s / _drop_time.get();
+        if (is_positive(floor_load)) {
+            const float floor_thr = powf(floor_load, 1.0f / e);
+            if (thr < floor_thr) {
+                thr = floor_thr;
+                _drop_limiting = true;
+            }
         }
     }
     _drop_last_thr = thr;

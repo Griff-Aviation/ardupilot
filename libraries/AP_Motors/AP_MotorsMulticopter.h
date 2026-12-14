@@ -120,7 +120,7 @@ public:
 
 protected:
 
-    // collective load-drop limit: hold the collective's fall to at most 1/MOT_DROP_TIME per second
+    // collective load-drop limit: hold the fall of throttle^MOT_DROP_EXP to at most 1/MOT_DROP_TIME per second
     float               apply_load_drop_limit(float thr);
     bool                load_drop_active() const;
     float               _drop_last_thr;         // collective after the limit on the previous loop
@@ -177,6 +177,7 @@ protected:
     AP_Float            _drop_time;             // collective load-drop limit: least time for the collective to fall from 1 to 0 (0 = off)
     AP_Int8             _drop_gen;              // collective load-drop limit gate: 0 = always, 1 = only while the generator runs
     AP_Int16            _drop_gen_rpm;          // generator speed at or above which it counts as running (gate 1)
+    AP_Float            _drop_exp;              // load estimate = throttle^this (1 = throttle itself)
     AP_Float            _safe_time;             // Time for the esc when transitioning between zero pwm to minimum
     AP_Float            _spin_arm;              // throttle out ratio which produces the armed spin rate.  (i.e. 0 ~ 1 ) of the full throttle range
     AP_Float            _batt_current_max;      // current over which maximum throttle is limited
