@@ -12,13 +12,15 @@ extern const AP_HAL::HAL& hal;
 void AP_BattMonitor_Backend::Log_Write_BAT(const uint8_t instance, const uint64_t time_us) const
 {
     bool has_curr = has_current();
+    const bool remote = _state.type == AP_BattMonitor::Type::Mavlink;
+    const bool has_wh = remote ? has_consumed_energy() : has_curr;
     uint8_t percent = -1;
     IGNORE_RETURN(capacity_remaining_pct(percent));
 
     float temperature;
-    int16_t temperature_cd = 0;
+    int16_t temperature_cd = remote ? INT16_MAX : 0;
     if (get_temperature(temperature)) {
-        temperature_cd = temperature * 100.0;
+        temperature_cd = remote ? constrain_int32(lroundf(temperature * 100), INT16_MIN, INT16_MAX - 1) : temperature * 100.0;
     }
 
     uint8_t soh_pct = 0;
@@ -28,11 +30,11 @@ void AP_BattMonitor_Backend::Log_Write_BAT(const uint8_t instance, const uint64_
         LOG_PACKET_HEADER_INIT(LOG_BAT_MSG),
         time_us             : time_us,
         instance            : instance,
-        voltage             : _state.voltage,
-        voltage_resting     : _state.voltage_resting_estimate,
+        voltage             : has_voltage() ? _state.voltage : AP::logger().quiet_nanf(),
+        voltage_resting     : has_voltage() ? _state.voltage_resting_estimate : AP::logger().quiet_nanf(),
         current_amps        : has_curr ? _state.current_amps : AP::logger().quiet_nanf(),
-        current_total       : has_curr ? _state.consumed_mah : AP::logger().quiet_nanf(),
-        consumed_wh         : has_curr ? _state.consumed_wh : AP::logger().quiet_nanf(),
+        current_total       : has_consumed_charge() ? _state.consumed_mah : AP::logger().quiet_nanf(),
+        consumed_wh         : has_wh ? _state.consumed_wh : AP::logger().quiet_nanf(),
         temperature         : temperature_cd,
         resistance          : _state.resistance,
         rem_percent         : percent,

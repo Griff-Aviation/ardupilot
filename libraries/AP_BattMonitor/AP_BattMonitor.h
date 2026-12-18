@@ -263,7 +263,12 @@ public:
     bool handle_scripting(uint8_t idx, const struct BattMonitorScript_State &state);
 #endif
 
+#if AP_BATTERY_MAV_ENABLED
     void handle_mavlink_battery_status(const mavlink_message_t &msg);
+    // Source fields for locally generated telemetry. The outgoing ID is the monitor instance.
+    const mavlink_battery_status_t *mavlink_status(uint8_t instance) const;
+    bool voltage_available(uint8_t instance) const;
+#endif
 
 protected:
 
@@ -279,7 +284,9 @@ private:
     uint8_t     _num_instances;                                     /// number of monitors
 
     void convert_dynamic_param_groups(uint8_t instance);
+#if AP_BATTERY_MAV_ENABLED
     void warn_on_duplicate_mavlink_identities() const;
+#endif
 
     /// returns the failsafe state of the battery
     Failsafe check_failsafe(const uint8_t instance);

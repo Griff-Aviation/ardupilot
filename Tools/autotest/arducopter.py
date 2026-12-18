@@ -1189,6 +1189,268 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.progress("All Battery failsafe tests complete")
 
+    def MAVLinkBatteryStatus(self):
+        '''Receive MAVLink battery reports from two components and check local telemetry'''
+        self.set_parameters({
+            'BATT_MONITOR': 32,
+            'BATT2_MONITOR': 32,
+            'LOG_DISARMED': 1,
+        })
+        self.reboot_sitl()
+        self.set_parameters({
+            'BATT_MAV_SYS': 1, 'BATT_MAV_CMP': 25, 'BATT_MAV_ID': 1,
+            'BATT2_MAV_SYS': 1, 'BATT2_MAV_CMP': 26, 'BATT2_MAV_ID': 1,
+        })
+        self.set_message_rate_hz('BATTERY_STATUS', 10)
+        unknown = 65535
+        ok = mavutil.mavlink.MAV_BATTERY_CHARGE_STATE_OK
+        unhealthy = mavutil.mavlink.MAV_BATTERY_CHARGE_STATE_UNHEALTHY
+        failed = mavutil.mavlink.MAV_BATTERY_CHARGE_STATE_FAILED
+
+        normal = (2150, -250, 4321, 3600, 45, 90, 2)
+
+        def send(component, volts, charge=ok, mask=0, battery_id=1, sysid=1, v1=False, data=normal, identity=(2, 3)):
+            temp, current, mah, energy, pct, seconds, mode = data
+            base = (volts + [unknown] * 10)[:10]
+            ext = (volts[10:] + [0] * 4)[:4]
+            fields = (battery_id, *identity, temp, base, current, mah, energy, pct)
+            if v1:
+                # A v2 encoder with force_mavlink1 can still include extension bytes.
+                from pymavlink.dialects.v10 import ardupilotmega as mavlink1
+                mavlink1.MAVLink(self.mav, srcSystem=sysid, srcComponent=component).battery_status_send(*fields)
+                return
+            link = mavutil.mavlink.MAVLink(self.mav, srcSystem=sysid, srcComponent=component)
+            link.battery_status_send(*fields, seconds, charge, ext, mode, mask)
+
+        def check(instance, volts, charge=ok, mask=0, data=normal, identity=(2, 3)):
+            expected = (volts + [unknown] * 10)[:10]
+            ext = (volts[10:] + [0] * 4)[:4]
+            start = self.get_sim_time_cached()
+            last = None
+            while self.get_sim_time_cached() - start < 4:
+                msg = self.assert_receive_message('BATTERY_STATUS')
+                if msg.get_srcSystem() != 1 or msg.get_srcComponent() != 1 or msg.id != instance:
+                    continue
+                last = msg
+                metadata = (0, 0) if data is None else identity
+                measures = data if data is not None else (32767, -1, -1, -1, -1, 0, 0)
+                actual = (msg.battery_function, msg.type, msg.temperature, msg.current_battery,
+                          msg.current_consumed, msg.energy_consumed, msg.battery_remaining, msg.time_remaining, msg.mode)
+                if (list(msg.voltages) == expected and list(msg.voltages_ext) == ext and
+                        msg.charge_state == charge and msg.fault_bitmask == mask and actual == metadata + measures):
+                    return
+            raise NotAchievedException("Expected battery %u %s state %u, got %s" % (instance, volts, charge, last))
+
+        for volts in ([56000], [65534, 2466], [65534, 14466], [65534, 2466], [56000]):
+            send(25, volts)
+            send(26, [48000])
+            check(0, volts)
+            check(1, [48000])
+            self.delay_sim_time(0.3)
+            if len(volts) == 2:
+                self.wait_message_field_values('SYS_STATUS', {'voltage_battery': unknown}, timeout=3)
+
+        self.start_subtest("Cell extensions, zero-trimmed frames and independent counters")
+        send(25, [4000] * 14)
+        send(26, [47000], data=normal[:-1] + (1,), identity=(3, 1))
+        check(0, [4000] * 14)
+        check(1, [47000], data=normal[:-1] + (1,), identity=(3, 1))
+        capacity = self.get_parameter('BATT_CAPACITY')
+        info = mavutil.mavlink.MAVLink(self.mav, srcSystem=1, srcComponent=25)
+        info.smart_battery_info_send(1, 1, 1, 20000, 18000, 1, b'123', b'test', 200, 50000, 51000, 52000)
+        self.delay_sim_time(0.3)
+        self.assert_parameter_value('BATT_CAPACITY', capacity)
+        self.assert_parameter_value('BATT_MAV_CMP', 25)
+        for data in ((32767, -1, 2147483647, -1, -1, 0, 0), (0, -1, -1, 72, 0, 0, 0)):
+            send(25, [4000] * 3, charge=0, data=data)
+            check(0, [4000] * 3, charge=0, data=data)
+            self.delay_sim_time(0.4)
+
+        self.start_subtest("Fault precedence and independent source identity")
+        send(25, [55000], failed, 4)
+        send(26, [48000])
+        check(0, [55000], failed, 4)
+        check(1, [48000])
+        send(25, [54000], ok, 4)
+        check(0, [54000], unhealthy, 4)
+        self.assert_prearm_failure("Battery 1 unhealthy", other_prearm_failures_fatal=False)
+        send(25, [53000], v1=True)
+        check(0, [53000], charge=0, data=normal[:5] + (0, 0))
+
+        self.start_subtest("Missing voltage, mismatched IDs and loss of contact")
+        for _ in range(7):
+            send(25, [])
+            send(27, [11111])
+            send(25, [22222], battery_id=2)
+            send(25, [33333], sysid=2)
+            self.delay_sim_time(1)
+        check(0, [], unhealthy)
+        check(1, [], unhealthy, data=None)
+        self.wait_message_field_values('SYS_STATUS', {'voltage_battery': unknown}, timeout=3)
+        send(25, [0])
+        check(0, [0])
+        send(25, [56000])
+        check(0, [56000])
+        self.delay_sim_time(1)
+        self.start_subtest("Select a corrected total without inventing cell voltages")
+        self.set_parameter('BATT_OPTIONS', 64)
+        for _ in range(4):
+            send(25, [4000] * 14, data=(2150, 100, 100, 360, 45, 90, 0))
+            self.delay_sim_time(1)
+        send(25, [3000] * 14, data=(2150, 2000, 100, 360, 45, 90, 0))
+        for _ in range(20):
+            m = self.assert_receive_message('BATTERY_STATUS')
+            if m.id == 0 and m.current_battery == 2000 and 42000 < m.voltages[0] <= 57000:
+                break
+        else:
+            raise NotAchievedException("Missing corrected battery voltage")
+        self.set_parameter('BATT_OPTIONS', 0)
+        check(0, [3000] * 14, data=(2150, 2000, 100, 360, 45, 90, 0))
+        self.start_subtest("Check logged voltages and counter availability")
+        log = self.dfreader_for_current_onboard_log()
+        plateaus = [56, 68, 80, 68, 56]
+        charge_only = energy_only = expired = False
+        while True:
+            m = log.recv_match(type='BAT')
+            if m is None:
+                break
+            if m.Inst != 0:
+                continue
+            if plateaus and abs(m.Volt - plateaus[0]) < 0.001:
+                plateaus.pop(0)
+            if math.isnan(m.Curr):
+                # The BIN float rounds INT32_MAX to the next representable value.
+                charge_only |= m.CurrTot == 2147483648 and math.isnan(m.EnrgTot)
+                energy_only |= math.isnan(m.CurrTot) and m.EnrgTot == 2
+            expired |= not plateaus and math.isnan(m.Volt) and not m.H
+        if plateaus or not (charge_only and energy_only and expired):
+            raise NotAchievedException("Missing BAT plateaus %s, charge=%s energy=%s expired=%s" %
+                                       (plateaus, charge_only, energy_only, expired))
+        self.set_message_rate_hz('BATTERY_STATUS', 0)
+        self.check_mavlink_battery_routes()
+        self.check_mavlink_battery_failsafe()
+
+    def check_mavlink_battery_routes(self):
+        self.start_subtest("Local battery status versus forwarded broadcasts")
+        self.set_parameters({'SERIAL2_PROTOCOL': 1, 'BATT2_MAV_CMP': 25})
+        self.context_collect('BATTERY_STATUS')
+        self.context_collect('NAMED_VALUE_FLOAT')
+        self.context_collect('STATUSTEXT')
+        for private in (False, True):
+            self.set_parameter('MAV3_OPTIONS', 2 if private else 0)
+            self.reboot_sitl()
+            self.wait_statustext("Battery 1 and 2 share MAV src 1/25/1", check_context=True, timeout=5)
+            self.set_message_rate_hz('BATTERY_STATUS', 10)
+            port = self.adjust_ardupilot_port(5763)
+            sender = mavutil.mavlink_connection('tcp:localhost:%u' % port, source_system=1, source_component=25)
+            try:
+                if not private:
+                    self.start_subtest("MAVLink 1 output must retain the complete 14-cell total")
+                    self.set_message_rate_hz('BATTERY_STATUS', 10, mav=sender)
+                    sender.mav.battery_status_send(1, 2, 3, 2150, [4000] * 10, -250, 123, 360, 88,
+                                                   90, 1, [4000] * 4, 2, 0)
+                    for _ in range(20):
+                        m = self.assert_receive_message('BATTERY_STATUS', mav=sender)
+                        if m.id == 0 and m.voltages[0] == 56000:
+                            break
+                    else:
+                        raise NotAchievedException("Missing complete MAVLink 1 pack voltage")
+                    if (m.get_msgbuf()[0] != 0xfe or len(m.get_payload()) != 36 or
+                            list(m.voltages[1:]) != [65535] * 9 or m.current_battery != -250 or
+                            m.current_consumed != 123 or m.energy_consumed != 360 or m.battery_remaining != 88 or
+                            m.temperature != 2150 or m.battery_function != 2 or m.type != 3):
+                        raise NotAchievedException("Invalid MAVLink 1 report %s" % m)
+                    self.set_parameter('SERIAL2_PROTOCOL', 2)
+                for internal in (False, True):
+                    self.set_parameter('BATT_OPTIONS', 256 if internal else 0)
+                    self.delay_sim_time(0.5)
+                    self.context_clear_collection('BATTERY_STATUS')
+                    self.context_clear_collection('NAMED_VALUE_FLOAT')
+                    sender.mav.named_value_float_send(0, b'route', 1.0)
+                    sender.mav.battery_status_send(1, 0, 0, 2150, [56000] + [65535] * 9, 200, 123, 360, 88)
+                    self.delay_sim_time(2)
+                    reports = self.context_collection('BATTERY_STATUS')
+                    sources = {(m.get_srcSystem(), m.get_srcComponent(), m.id) for m in reports if m.voltages[0] == 56000}
+                    expected = set()
+                    if not private:
+                        expected.add((1, 25, 1))
+                    if not internal:
+                        expected.add((1, 1, 0))  # only the first of two identically configured monitors
+                    if sources != expected:
+                        raise NotAchievedException("Battery routes %s, expected %s" % (sources, expected))
+                    other = self.context_collection('NAMED_VALUE_FLOAT')
+                    if any(m.get_srcComponent() == 25 for m in other) == private:
+                        raise NotAchievedException("Unexpected routing of unrelated traffic")
+            finally:
+                sender.close()
+
+        self.start_subtest("Loopback rejection and an external battery with ID zero")
+        self.set_parameters({'BATT_OPTIONS': 0, 'BATT_MAV_CMP': 1, 'BATT_MAV_ID': 0,
+                             'BATT2_MAV_SYS': 2, 'BATT2_MAV_ID': 0})
+        self.delay_sim_time(0.5)
+        self.context_clear_collection('BATTERY_STATUS')
+        for system, component in ((1, 1), (2, 25)):
+            sender = mavutil.mavlink.MAVLink(self.mav, srcSystem=system, srcComponent=component)
+            sender.battery_status_send(0, 0, 0, 2150, [51000] + [65535] * 9, 200, 123, 360, 88)
+        self.delay_sim_time(2)
+        reports = self.context_collection('BATTERY_STATUS')
+        local = {m.id for m in reports if m.get_srcComponent() == 1 and m.voltages[0] == 51000}
+        if local != {1}:
+            raise NotAchievedException("Expected only the external battery, got %s" % local)
+
+    def check_mavlink_battery_failsafe(self):
+        self.start_subtest("Remote failure on the ground and in flight")
+        self.set_parameters({'BATT_MAV_CMP': 25, 'BATT_MAV_ID': 1,
+                             'BATT_CAPACITY': 5000, 'BATT_CRT_MAH': 500, 'BATT_FS_CRT_ACT': 1,
+                             'BATT_LOW_MAH': 0, 'BATT_LOW_VOLT': 0, 'BATT_CRT_VOLT': 0})
+        self.reboot_sitl()
+        sender = mavutil.mavlink.MAVLink(self.mav, srcSystem=1, srcComponent=25)
+        second = mavutil.mavlink.MAVLink(self.mav, srcSystem=2, srcComponent=25)
+        fault = 0
+        mah = 100
+
+        def feed_battery(mav, msg):
+            if msg.get_type() == 'ATTITUDE':
+                sender.battery_status_send(1, 0, 0, 2150, [56000] + [65535] * 9, -1, mah, -1, -1,
+                                           0, mavutil.mavlink.MAV_BATTERY_CHARGE_STATE_OK, [0] * 4, 0, fault)
+                second.battery_status_send(0, 0, 0, 2150, [48000] + [65535] * 9, 100, 100, -1, -1)
+
+        self.set_message_rate_hz('ATTITUDE', 25)
+        self.install_message_hook_context(feed_battery)
+        self.zero_throttle()
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+        fault = 4
+        self.wait_statustext("Battery 1 is unhealthy")
+        self.wait_disarmed(timeout=5)
+        fault = 0
+        self.context_clear_collection('STATUSTEXT')
+        self.reboot_sitl()
+        self.set_message_rate_hz('ATTITUDE', 25)
+        self.takeoff(10, mode="LOITER")
+        contacts = [m for m in self.context_collection('STATUSTEXT') if 'Battery 1 MAV source 1/25/1' in m.text]
+        if len(contacts) != 1:
+            raise NotAchievedException("Expected one source announcement per connection, got %u" % len(contacts))
+        self.context_clear_collection('STATUSTEXT')
+        fault = 4
+        self.wait_statustext("Battery 1 is unhealthy")
+        self.delay_sim_time(2)
+        fault = 0
+        self.wait_statustext("Battery 1 fault cleared")
+        fault = 4
+        self.delay_sim_time(2)
+        self.assert_mode_is('LOITER')
+        messages = self.context_collection('STATUSTEXT')
+        warnings = [m for m in messages if 'Battery 1 is unhealthy' in m.text]
+        faults = [m for m in messages if 'Battery 1 state 1 fault 0x00000004' in m.text]
+        if len(warnings) != 1 or len(faults) != 2 or not self.armed():
+            raise NotAchievedException("Unexpected response to repeated battery faults")
+        # A simultaneous local critical threshold still commands LAND without a current reading.
+        mah = 4600
+        self.wait_mode('LAND', timeout=10)
+        self.wait_disarmed()
+        self.set_message_rate_hz('ATTITUDE', 0)
+
     def BatteryMissing(self):
         ''' Test battery health pre-arm and missing failsafe'''
         self.context_push()
@@ -12294,6 +12556,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         ret = ([
              self.BatteryFailsafe,
              self.BatteryMissing,
+             self.MAVLinkBatteryStatus,
              self.VibrationFailsafe,
              self.EK3AccelBias,
              self.StabilityPatch,

@@ -315,7 +315,19 @@ void GCS_MAVLINK::send_battery_status(const uint8_t instance) const
     const uint16_t max_cell_mV = 0xFFFEU;
     const uint16_t invalid_cell_mV = 0xFFFFU;
 
-    if (battery.has_cell_voltages(instance)) {
+    bool send_cells = battery.has_cell_voltages(instance);
+    const float selected_voltage = battery.gcs_voltage(instance);
+#if AP_BATTERY_MAV_ENABLED
+    const auto *source = battery.mavlink_status(instance);
+    if (source != nullptr && send_cells) {
+        // Report the selected total if cells would lose the correction or if
+        // a MAVLink 1 link would drop cells 11 to 14.
+        const auto &cells = battery.get_cell_voltages(instance).cells;
+        const bool needs_extensions = cells[ARRAY_SIZE(cell_mvolts)] != invalid_cell_mV;
+        send_cells = is_equal(selected_voltage, battery.voltage(instance)) && !(sending_mavlink1() && needs_extensions);
+    }
+#endif
+    if (send_cells) {
         const AP_BattMonitor::cells& batt_cells = battery.get_cell_voltages(instance);
         static_assert(sizeof(cell_mvolts) <= sizeof(batt_cells.cells), "cell array length not large enough");
 
@@ -334,7 +346,7 @@ void GCS_MAVLINK::send_battery_status(const uint8_t instance) const
              1) we may be reporting sag corrected voltage
              2) the battery may have more cells than can be reported by the backend, so the actual voltage may be higher than the sum
         */
-        const float voltage_mV = battery.gcs_voltage(instance) * 1e3f;
+        const float voltage_mV = selected_voltage * 1e3f;
         float voltage_mV_sum = 0;
         uint8_t non_zero_cell_count = 0;
         for (uint8_t i=0; i<MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_LEN; i++) {
@@ -363,11 +375,30 @@ void GCS_MAVLINK::send_battery_status(const uint8_t instance) const
                 }
             }
         }
+#if AP_BATTERY_MAV_ENABLED
+        if (source != nullptr) {
+            for (auto &mv : cell_mvolts_ext) {
+                if (mv == invalid_cell_mV) {
+                    mv = 0;
+                }
+            }
+        }
+#endif
     } else {
         // for battery monitors that cannot provide voltages for individual cells the battery's total voltage is put into the first cell
         // if the total voltage cannot fit into a single field, the remainder into subsequent fields.
         // the GCS can then recover the pack voltage by summing all non ignored cell values an we can report a pack up to 655.34 V
-        float voltage_mV = battery.gcs_voltage(instance) * 1e3f;
+        float voltage_mV = selected_voltage * 1e3f;
+#if AP_BATTERY_MAV_ENABLED
+        bool measured_zero = false;
+        if (source != nullptr) {
+            voltage_mV = roundf(voltage_mV);
+            if (!battery.voltage_available(instance) || voltage_mV > ARRAY_SIZE(cell_mvolts) * max_cell_mV) {
+                voltage_mV = -1;
+            }
+            measured_zero = is_zero(voltage_mV);
+        }
+#endif
         for (uint8_t i = 0; i < MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_LEN; i++) {
           if (voltage_mV < 0.001f) {
               // too small to send to the GCS, set it to the no cell value
@@ -380,23 +411,43 @@ void GCS_MAVLINK::send_battery_status(const uint8_t instance) const
         for (uint8_t i = 0; i < MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_EXT_LEN; i++) {
             cell_mvolts_ext[i] = 0;
         }
+#if AP_BATTERY_MAV_ENABLED
+        if (measured_zero) {
+            cell_mvolts[0] = 0;
+        }
+#endif
     }
 
     float current, consumed_mah, consumed_wh;
     const int8_t percentage = battery_remaining_pct(instance);
     
-    if (battery.current_amps(current, instance)) {
-         current = constrain_float(current * 100,-INT16_MAX,INT16_MAX);
-    } else {
-        current = -1;
-    }
-    if (!battery.consumed_mah(consumed_mah, instance)) {
-        consumed_mah = -1;
-    }
-    if (battery.consumed_wh(consumed_wh, instance)) {
-        consumed_wh *= 36;
-    } else {
-        consumed_wh = -1;
+    const bool got_current = battery.current_amps(current, instance);
+    uint8_t function = MAV_BATTERY_FUNCTION_UNKNOWN;
+    uint8_t type = MAV_BATTERY_TYPE_UNKNOWN;
+    uint8_t mode = MAV_BATTERY_MODE_UNKNOWN;
+    int32_t charge, energy;
+    int16_t temperature = INT16_MAX;
+#if AP_BATTERY_MAV_ENABLED
+    if (source != nullptr) {
+        function = source->battery_function;
+        type = source->type;
+        mode = source->mode;
+        // Avoid precision loss in large cumulative counters and signed current.
+        current = got_current ? source->current_battery : -1;
+        charge = battery.consumed_mah(consumed_mah, instance) ? source->current_consumed : -1;
+        energy = battery.consumed_wh(consumed_wh, instance) ? source->energy_consumed : -1;
+        if (got_temperature) {
+            temperature = constrain_int32(lroundf(temp * 100), INT16_MIN, INT16_MAX - 1);
+        }
+    } else
+#endif
+    {
+        current = got_current ? constrain_float(current * 100, -INT16_MAX, INT16_MAX) : -1;
+        if (got_temperature) {
+            temperature = int16_t(temp * 100);
+        }
+        charge = battery.consumed_mah(consumed_mah, instance) ? consumed_mah : -1;
+        energy = battery.consumed_wh(consumed_wh, instance) ? consumed_wh * 36 : -1;
     }
     uint32_t time_remaining;
     if (!battery.time_remaining(time_remaining, instance)) {
@@ -405,18 +456,18 @@ void GCS_MAVLINK::send_battery_status(const uint8_t instance) const
 
     mavlink_msg_battery_status_send(chan,
                                     instance, // id
-                                    MAV_BATTERY_FUNCTION_UNKNOWN, // function
-                                    MAV_BATTERY_TYPE_UNKNOWN, // type
-                                    got_temperature ? ((int16_t) (temp * 100)) : INT16_MAX, // temperature. INT16_MAX if unknown
+                                    function,
+                                    type,
+                                    temperature,
                                     cell_mvolts, // cell voltages
                                     current,      // current in centiampere
-                                    consumed_mah, // total consumed current in milliampere.hour
-                                    consumed_wh,  // consumed energy in hJ (hecto-Joules)
+                                    charge, // mAh
+                                    energy, // hJ
                                     constrain_int16(percentage, -1, 100),
                                     time_remaining, // time remaining, seconds
                                     battery.get_mavlink_charge_state(instance), // battery charge state
                                     cell_mvolts_ext, // Cell 11..14 voltages
-                                    0, // battery mode
+                                    mode,
                                     battery.get_mavlink_fault_bitmask(instance));   // fault_bitmask
 }
 
@@ -6021,6 +6072,17 @@ void GCS_MAVLINK::send_sys_status()
     const uint16_t dropped_logmessage_count = UINT16_MAX;
 #endif  // HAL_LOGGING_ENABLED
 
+#if AP_BATTERY_ENABLED
+    float voltage_mv = battery.gcs_voltage() * 1000;
+#if AP_BATTERY_MAV_ENABLED
+    if (battery.mavlink_status(AP_BATT_PRIMARY_INSTANCE) != nullptr) {
+        voltage_mv = roundf(voltage_mv);
+        if (!battery.voltage_available(AP_BATT_PRIMARY_INSTANCE) || voltage_mv >= UINT16_MAX) {
+            voltage_mv = UINT16_MAX;
+        }
+    }
+#endif
+#endif
     mavlink_msg_sys_status_send(
         chan,
         control_sensors_present,
@@ -6032,7 +6094,7 @@ void GCS_MAVLINK::send_sys_status()
         0,
 #endif
 #if AP_BATTERY_ENABLED
-        battery.gcs_voltage() * 1000,  // mV
+        voltage_mv, // mV
         battery_current,        // in 10mA units
         battery_remaining,      // in %
 #else

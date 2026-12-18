@@ -47,6 +47,10 @@ public:
     /// returns true if battery monitor instance provides current info
     virtual bool has_current() const = 0;
 
+    // Most monitors integrate charge from current. A remote monitor can report either independently.
+    virtual bool has_consumed_charge() const { return has_current(); }
+    virtual bool has_voltage() const { return true; }
+
     // returns true if battery monitor provides individual cell voltages
     virtual bool has_cell_voltages() const { return false; }
 
@@ -116,6 +120,7 @@ protected:
     // checks what failsafes could be triggered
     void check_failsafe_types(bool &low_voltage, bool &low_capacity, bool &critical_voltage, bool &critical_capacity) const;
     void update_consumed(AP_BattMonitor::BattMonitor_State &state, uint32_t dt_us);
+    void reset_resistance_estimate();
 
 private:
     // resistance estimate
