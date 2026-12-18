@@ -2118,6 +2118,10 @@ function MotorsMatrix:get_lost_motor() end
 ---@return boolean
 function MotorsMatrix:get_thrust_boost() end
 
+-- desc return true once fast motor-loss mode (MOT_LOSS_FAST) has engaged; latched until spool-down or disarm
+---@return boolean
+function MotorsMatrix:get_motor_loss_fast() end
+
 
 -- Sub singleton
 sub = {}

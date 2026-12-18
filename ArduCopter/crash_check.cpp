@@ -180,6 +180,128 @@ void Copter::thrust_loss_check()
     }
 }
 
+#if FRAME_CONFIG != HELI_FRAME
+// fast motor-loss check (MOT_LOSS_FAST, twin test only, off by default)
+// Marks a motor lost within MOT_LOSS_TIME when either:
+//   a) ESC telemetry: its rpm is below MOT_LOSS_RPM x the mean rpm of the other motors while its command is >= MOT_LOSS_CMD, or
+//   b) rate error: the roll/pitch rate error is >= MOT_LOSS_RATE while the highest-commanded motor is at or above MOT_LOSS_SAT,
+// on the same motor for the whole window. It then puts the mixer into motor-loss mode at once (see AP_MotorsMatrix::set_motor_loss_fast).
+// Called at the main loop rate. Does nothing when MOT_LOSS_FAST is 0.
+void Copter::motor_loss_fast_check()
+{
+    static uint16_t esc_counter;        // loop iterations the ESC detector has held on esc_motor
+    static int8_t esc_motor = -1;
+    static uint16_t rate_counter;       // loop iterations the rate detector has held on rate_motor
+    static int8_t rate_motor = -1;
+
+    if (!motors->loss_fast_enabled() || motors->get_motor_loss_fast()) {
+        esc_counter = rate_counter = 0;
+        return;
+    }
+    if (!motors->armed() || ap.land_complete || standby_active || !motors->spool_up_complete()) {
+        esc_counter = rate_counter = 0;
+        return;
+    }
+
+    const float loop_rate_hz = scheduler.get_loop_rate_hz();
+    const uint16_t trigger_count = MAX(1U, (uint16_t)(constrain_float(motors->loss_time_s(), 0.0f, 1.0f) * loop_rate_hz));
+
+    // a) ESC telemetry rpm collapse
+    int8_t esc_candidate = -1;
+#if HAL_WITH_ESC_TELEM
+    if (is_positive(motors->loss_rpm_ratio())) {
+        float rpm[AP_MOTORS_MAX_NUM_MOTORS];
+        bool rpm_ok[AP_MOTORS_MAX_NUM_MOTORS] {};
+        float rpm_sum = 0.0f;
+        uint8_t rpm_count = 0;
+        for (uint8_t i = 0; i < AP_MOTORS_MAX_NUM_MOTORS; i++) {
+            float thr;
+            uint8_t chan;
+            if (!motors->get_thrust(i, thr) || !SRV_Channels::find_channel(SRV_Channels::get_motor_function(i), chan)) {
+                continue;
+            }
+            if (AP::esc_telem().get_rpm(chan, rpm[i])) {
+                rpm_ok[i] = true;
+                rpm_sum += rpm[i];
+                rpm_count++;
+            }
+        }
+        float lowest_ratio = motors->loss_rpm_ratio();
+        for (uint8_t i = 0; i < AP_MOTORS_MAX_NUM_MOTORS && rpm_count >= 3; i++) {
+            float thr;
+            if (!rpm_ok[i] || !motors->get_thrust(i, thr) || thr < motors->loss_cmd()) {
+                continue;
+            }
+            const float others_mean = (rpm_sum - rpm[i]) / (rpm_count - 1);
+            if (others_mean < 100.0f) {
+                // no usable telemetry from the other motors
+                continue;
+            }
+            const float ratio = rpm[i] / others_mean;
+            if (ratio < lowest_ratio) {
+                lowest_ratio = ratio;
+                esc_candidate = i;
+            }
+        }
+    }
+#endif
+    if (esc_candidate >= 0 && esc_candidate == esc_motor) {
+        esc_counter++;
+    } else {
+        esc_motor = esc_candidate;
+        esc_counter = (esc_candidate >= 0) ? 1 : 0;
+    }
+
+    // b) roll/pitch rate error with one motor saturated
+    int8_t rate_candidate = -1;
+    if (is_positive(motors->loss_rate_dps())) {
+        const Vector3f rate_error_rads = attitude_control->rate_bf_targets() - ahrs.get_gyro();
+        if (degrees(rate_error_rads.xy().length()) >= motors->loss_rate_dps()) {
+            float thr_high = 0.0f;
+            for (uint8_t i = 0; i < AP_MOTORS_MAX_NUM_MOTORS; i++) {
+                float thr;
+                if (motors->get_thrust(i, thr) && thr > thr_high) {
+                    thr_high = thr;
+                    rate_candidate = i;
+                }
+            }
+            if (thr_high < motors->loss_sat()) {
+                rate_candidate = -1;
+            }
+        }
+    }
+    if (rate_candidate >= 0 && rate_candidate == rate_motor) {
+        rate_counter++;
+    } else {
+        rate_motor = rate_candidate;
+        rate_counter = (rate_candidate >= 0) ? 1 : 0;
+    }
+
+    int8_t lost = -1;
+    const char *source = "";
+    if (esc_counter >= trigger_count) {
+        lost = esc_motor;
+        source = "ESC rpm";
+    } else if (rate_counter >= trigger_count) {
+        lost = rate_motor;
+        source = "rate err";
+    }
+    if (lost < 0) {
+        return;
+    }
+    esc_counter = rate_counter = 0;
+    if (motors->set_motor_loss_fast(lost)) {
+        LOGGER_WRITE_ERROR(LogErrorSubsystem::THRUST_LOSS_CHECK, LogErrorCode::FAILSAFE_OCCURRED);
+        gcs().send_text(MAV_SEVERITY_EMERGENCY, "Motor loss (fast): motor %d, %s", (int)lost + 1, source);
+#if AP_GRIPPER_ENABLED
+        if (copter.option_is_enabled(FlightOption::RELEASE_GRIPPER_ON_THRUST_LOSS)) {
+            gripper.release();
+        }
+#endif
+    }
+}
+#endif  // FRAME_CONFIG != HELI_FRAME
+
 // check for a large yaw imbalance, could be due to badly calibrated ESC or misaligned motors
 void Copter::yaw_imbalance_check()
 {

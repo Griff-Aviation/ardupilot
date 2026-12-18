@@ -787,6 +787,9 @@ private:
     // crash_check.cpp
     void crash_check();
     void thrust_loss_check();
+#if FRAME_CONFIG != HELI_FRAME
+    void motor_loss_fast_check();
+#endif
     void yaw_imbalance_check();
     LowPassFilterFloat yaw_I_filt{0.05f};
     uint32_t last_yaw_warn_ms;
