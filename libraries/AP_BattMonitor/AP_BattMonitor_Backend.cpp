@@ -82,6 +82,18 @@ bool AP_BattMonitor_Backend::capacity_remaining_pct(uint8_t &percentage) const
     return true;
 }
 
+void AP_BattMonitor_Backend::reset_resistance_estimate()
+{
+    _resistance_timer_ms = 0;
+    _voltage_filt = 0;
+    _current_max_amps = 0;
+    _current_filt_amps = 0;
+    _resistance_voltage_ref = 0;
+    _resistance_current_ref = 0;
+    _state.resistance = 0;
+    _state.voltage_resting_estimate = 0;
+}
+
 // update battery resistance estimate
 // faster rates of change of the current and voltage readings cause faster updates to the resistance estimate
 // the battery resistance is calculated by comparing the latest current and voltage readings to a low-pass filtered current and voltage
@@ -89,7 +101,7 @@ bool AP_BattMonitor_Backend::capacity_remaining_pct(uint8_t &percentage) const
 void AP_BattMonitor_Backend::update_resistance_estimate()
 {
     // return immediately if no current
-    if (!has_current() || !is_positive(_state.current_amps)) {
+    if (!has_voltage() || !has_current() || !is_positive(_state.current_amps)) {
         return;
     }
 
@@ -225,6 +237,11 @@ bool AP_BattMonitor_Backend::arming_checks(char * buffer, size_t buflen) const
                                 !(_params._low_voltage > _params._critical_voltage);
 
     bool result = update_check(buflen, buffer, !_state.healthy, "unhealthy");
+#if AP_BATTERY_MAV_ENABLED
+    if (_state.type == AP_BattMonitor::Type::Mavlink && _params._arming_minimum_capacity > 0) {
+        result = result && update_check(buflen, buffer, !has_consumed_charge(), "capacity unavailable");
+    }
+#endif
     result = result && update_check(buflen, buffer, below_arming_voltage, "below minimum arming voltage");
     result = result && update_check(buflen, buffer, below_arming_capacity, "below minimum arming capacity");
     result = result && update_check(buflen, buffer, low_voltage,  "low voltage failsafe");
@@ -251,6 +268,10 @@ void AP_BattMonitor_Backend::check_failsafe_types(bool &low_voltage, bool &low_c
             break;
     }
 
+    if (!has_voltage()) {
+        voltage_used = 0;
+    }
+
     // check critical battery levels
     if ((voltage_used > 0) && (_params._critical_voltage > 0) && (voltage_used < _params._critical_voltage)) {
         critical_voltage = true;
@@ -258,8 +279,8 @@ void AP_BattMonitor_Backend::check_failsafe_types(bool &low_voltage, bool &low_c
         critical_voltage = false;
     }
 
-    // check capacity failsafe if current monitoring is enabled
-    if (has_current() && (_params._critical_capacity > 0) &&
+    // Check capacity only when the monitor supplies consumed charge.
+    if (has_consumed_charge() && (_params._critical_capacity > 0) &&
         ((_params._pack_capacity - _state.consumed_mah) < _params._critical_capacity)) {
         critical_capacity = true;
     } else {
@@ -272,8 +293,7 @@ void AP_BattMonitor_Backend::check_failsafe_types(bool &low_voltage, bool &low_c
         low_voltage = false;
     }
 
-    // check capacity if current monitoring is enabled
-    if (has_current() && (_params._low_capacity > 0) &&
+    if (has_consumed_charge() && (_params._low_capacity > 0) &&
         ((_params._pack_capacity - _state.consumed_mah) < _params._low_capacity)) {
         low_capacity = true;
     } else {
@@ -300,7 +320,7 @@ void AP_BattMonitor_Backend::update_esc_telem_outbound()
         type |= AP_ESC_Telem_Backend::TelemetryType::CURRENT;
     }
 
-    if (has_consumed_energy()) {
+    if (_state.type == AP_BattMonitor::Type::Mavlink ? has_consumed_charge() : has_consumed_energy()) {
         telem.consumption_mah = _state.consumed_mah;
         type |= AP_ESC_Telem_Backend::TelemetryType::CONSUMPTION;
     }

@@ -743,12 +743,14 @@ AP_BattMonitor::init()
         }
     }
 
+#if AP_BATTERY_MAV_ENABLED
     warn_on_duplicate_mavlink_identities();
+#endif
 }
 
+#if AP_BATTERY_MAV_ENABLED
 void AP_BattMonitor::warn_on_duplicate_mavlink_identities() const
 {
-#if AP_BATTERY_MAV_ENABLED
     for (uint8_t i = 0; i < _num_instances; i++) {
         if (drivers[i] == nullptr || allocated_type(i) != Type::Mavlink) {
             continue;
@@ -778,8 +780,8 @@ void AP_BattMonitor::warn_on_duplicate_mavlink_identities() const
                           int(lhs->configured_battery_id()));
         }
     }
-#endif
 }
+#endif
 
 void AP_BattMonitor::convert_dynamic_param_groups(uint8_t instance)
 {
@@ -890,9 +892,9 @@ bool AP_BattMonitor::healthy(uint8_t instance) const {
     return instance < _num_instances && state[instance].healthy;
 }
 
+#if AP_BATTERY_MAV_ENABLED
 void AP_BattMonitor::handle_mavlink_battery_status(const mavlink_message_t &msg)
 {
-#if AP_BATTERY_MAV_ENABLED
     mavlink_battery_status_t battery_status {};
     mavlink_msg_battery_status_decode(&msg, &battery_status);
 
@@ -905,10 +907,21 @@ void AP_BattMonitor::handle_mavlink_battery_status(const mavlink_message_t &msg)
             return;
         }
     }
-#else
-    (void)msg;
-#endif
 }
+
+const mavlink_battery_status_t *AP_BattMonitor::mavlink_status(uint8_t instance) const
+{
+    if (instance >= _num_instances || drivers[instance] == nullptr || allocated_type(instance) != Type::Mavlink) {
+        return nullptr;
+    }
+    return &static_cast<const AP_BattMonitor_MAV *>(drivers[instance])->status();
+}
+
+bool AP_BattMonitor::voltage_available(uint8_t instance) const
+{
+    return instance < _num_instances && drivers[instance] != nullptr && drivers[instance]->has_voltage();
+}
+#endif
 
 /// voltage - returns battery voltage in volts
 float AP_BattMonitor::voltage(uint8_t instance) const
@@ -963,7 +976,7 @@ bool AP_BattMonitor::current_amps(float &current, uint8_t instance) const {
 
 /// consumed_mah - returns total current drawn since start-up in milliampere.hours
 bool AP_BattMonitor::consumed_mah(float &mah, const uint8_t instance) const {
-    if ((instance < _num_instances) && (drivers[instance] != nullptr) && drivers[instance]->has_current()) {
+    if ((instance < _num_instances) && (drivers[instance] != nullptr) && drivers[instance]->has_consumed_charge()) {
         const float consumed_mah = state[instance].consumed_mah;
         if (isnan(consumed_mah)) {
             return false;
@@ -1035,7 +1048,7 @@ void AP_BattMonitor::check_failsafes(void)
                 case Failsafe::Unhealthy:
                     // Report only for unhealthy, could add action param in the future
                     action = 0;
-                    type_str = "missing, last:";
+                    type_str = allocated_type(i) == Type::Mavlink ? "unhealthy" : "missing, last:";
                     break;
                 case Failsafe::Low:
                     action = _params[i]._failsafe_low_action;
@@ -1047,8 +1060,12 @@ void AP_BattMonitor::check_failsafes(void)
                     break;
             }
 
-            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Battery %d is %s %.2fV used %.0f mAh", i + 1, type_str,
-                            (double)voltage(i), (double)state[i].consumed_mah);
+            if (allocated_type(i) == Type::Mavlink && (!drivers[i]->has_voltage() || !drivers[i]->has_consumed_charge())) {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Battery %d is %s", i + 1, type_str);
+            } else {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Battery %d is %s %.2fV used %.0f mAh", i + 1, type_str,
+                              (double)voltage(i), (double)state[i].consumed_mah);
+            }
             _has_triggered_failsafe = true;
 #ifndef HAL_BUILD_AP_PERIPH
             AP_Notify::flags.failsafe_battery = true;
@@ -1273,20 +1290,36 @@ bool AP_BattMonitor::reset_remaining_mask(uint16_t battery_mask, float percentag
     return ret;
 }
 
-// Returns the mavlink charge state. The following mavlink charge states are not used
-// MAV_BATTERY_CHARGE_STATE_EMERGENCY , MAV_BATTERY_CHARGE_STATE_FAILED
-// MAV_BATTERY_CHARGE_STATE_UNHEALTHY, MAV_BATTERY_CHARGE_STATE_CHARGING
-MAV_BATTERY_CHARGE_STATE AP_BattMonitor::get_mavlink_charge_state(const uint8_t instance) const 
+// Report this battery's health independently of other monitors.
+MAV_BATTERY_CHARGE_STATE AP_BattMonitor::get_mavlink_charge_state(const uint8_t instance) const
 {
     if (instance >= _num_instances) {
         return MAV_BATTERY_CHARGE_STATE_UNDEFINED;
     }
 
+#if AP_BATTERY_MAV_ENABLED
+    if (const auto *source = mavlink_status(instance)) {
+        const auto reported = MAV_BATTERY_CHARGE_STATE(source->charge_state);
+        if (!healthy(instance)) {
+            return reported == MAV_BATTERY_CHARGE_STATE_FAILED ? reported : MAV_BATTERY_CHARGE_STATE_UNHEALTHY;
+        }
+        if (reported == MAV_BATTERY_CHARGE_STATE_EMERGENCY) {
+            return reported;
+        }
+        if (state[instance].failsafe == Failsafe::Critical || reported == MAV_BATTERY_CHARGE_STATE_CRITICAL) {
+            return MAV_BATTERY_CHARGE_STATE_CRITICAL;
+        }
+        if (state[instance].failsafe == Failsafe::Low) {
+            return MAV_BATTERY_CHARGE_STATE_LOW;
+        }
+        return reported;
+    }
+#endif
     switch (state[instance].failsafe) {
 
     case Failsafe::None:
     case Failsafe::Unhealthy:
-        if (get_mavlink_fault_bitmask(instance) != 0 || !healthy()) {
+        if (get_mavlink_fault_bitmask(instance) != 0 || !healthy(instance)) {
             return MAV_BATTERY_CHARGE_STATE_UNHEALTHY;
         }
         return MAV_BATTERY_CHARGE_STATE_OK;

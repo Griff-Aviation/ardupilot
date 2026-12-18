@@ -15,7 +15,7 @@
 // @Field: Curr: measured current
 // @Field: CurrTot: consumed Ah, current * time
 // @Field: EnrgTot: consumed Wh, energy this battery has expended
-// @Field: Temp: measured temperature
+// @Field: Temp: measured temperature (327.67 when unavailable on a MAVLink monitor)
 // @Field: Res: estimated battery resistance
 // @Field: RemPct: remaining percentage
 // @Field: H: health

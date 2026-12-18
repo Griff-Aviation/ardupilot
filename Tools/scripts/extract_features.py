@@ -109,6 +109,7 @@ class ExtractFeatures(object):
 
 
             ('AP_BATTERY_{type}_ENABLED', r'AP_BattMonitor_(?P<type>.*)::init\b',),
+            ('AP_BATTERY_MAV_ENABLED', r'AP_BattMonitor_MAV::read\b',),
             ('AP_BATTERY_ESC_TELEM_OUTBOUND_ENABLED', r'AP_BattMonitor_Backend::update_esc_telem_outbound\b',),
             ('AP_BATTERY_WATT_MAX_ENABLED', 'Plane::throttle_watt_limiter',),
 
