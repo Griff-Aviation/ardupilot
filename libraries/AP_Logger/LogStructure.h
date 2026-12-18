@@ -1149,7 +1149,7 @@ struct PACKED log_DEBUG_FLOAT_ARRAY {
 // @Field: ThLimit: Throttle limit set due to battery current limitations
 // @Field: ThrAvMx: Maximum average throttle that can be used to maintain attitude control, derived from throttle mix params
 // @Field: ThrOut: Throttle output
-// @Field: FailFlags: bit 0 motor failed, bit 1 motors balanced, should be 2 in normal flight
+// @Field: FailFlags: bit 0 motor failed, bit 1 motors balanced, should be 2 in normal flight, bit 2 collective load-drop limit holding the throttle (MOT_DROP_TIME), bit 3 that limit armed
 
 // @LoggerMessage: DBFA
 // @Description: Logged MAVLink DEBUG_FLOAT_ARRAY payload for large debug and prototyping float arrays

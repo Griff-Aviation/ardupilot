@@ -231,6 +231,38 @@ const AP_Param::GroupInfo AP_MotorsMulticopter::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("SPOOL_TIM_DN", 44, AP_MotorsMulticopter, _spool_down_time, 0),
 
+    // @Param: DROP_TIME
+    // @DisplayName: Collective load-drop limit time
+    // @Description: Least time for the electrical load of the collective to fall from full to zero while flying (spool state throttle unlimited). The load is estimated as throttle^MOT_DROP_EXP (motor current rises faster than throttle), so the limit holds the load to a constant fall rate and lets the throttle fall faster once the load is small. It slows only the collective: roll, pitch and yaw mixing keep their full range, and while the limit holds the collective above its demand the throttle is reported as at its lower limit so the altitude controller does not wind up. Meant for series-hybrid aircraft whose generator cannot shed load as fast as the motors drop it (bus over-voltage). The aircraft keeps more thrust for part of this time after a fast throttle cut, so it climbs; keep the time short and pair it with a fast generator-side foldback. 0 disables it.
+    // @Range: 0 5
+    // @Units: s
+    // @Increment: 0.05
+    // @User: Advanced
+    AP_GROUPINFO("DROP_TIME", 52, AP_MotorsMulticopter, _drop_time, 0),
+
+    // @Param: DROP_GEN
+    // @DisplayName: Collective load-drop limit gate
+    // @Description: When the collective load-drop limit (MOT_DROP_TIME) acts. 0: always. 1: only while the generator (GEN_TYPE) reports a speed at or above MOT_DROP_GRPM; a generator without speed telemetry never opens the gate.
+    // @Values: 0:Always,1:Only while the generator runs
+    // @User: Advanced
+    AP_GROUPINFO("DROP_GEN", 53, AP_MotorsMulticopter, _drop_gen, 0),
+
+    // @Param: DROP_GRPM
+    // @DisplayName: Collective load-drop limit generator speed
+    // @Description: Generator speed at or above which the generator counts as running for MOT_DROP_GEN 1.
+    // @Range: 1 20000
+    // @Units: RPM
+    // @User: Advanced
+    AP_GROUPINFO("DROP_GRPM", 54, AP_MotorsMulticopter, _drop_gen_rpm, 1000),
+
+    // @Param: DROP_EXP
+    // @DisplayName: Collective load-drop limit load exponent
+    // @Description: The load the limit acts on is estimated as throttle raised to this power: 1 limits the throttle itself; about 1.5 follows motor current (thrust ~ throttle^2 at a fixed voltage, power ~ thrust^1.5).
+    // @Range: 1 3
+    // @Increment: 0.1
+    // @User: Advanced
+    AP_GROUPINFO("DROP_EXP", 55, AP_MotorsMulticopter, _drop_exp, 1.5),
+
     AP_GROUPEND
 };
 
@@ -271,6 +303,12 @@ void AP_MotorsMulticopter::output()
 
     // check for any external limit flags
     update_external_limits();
+
+    // the collective load-drop limit holds the throttle above its demand: report it as the lower limit so the
+    // altitude controller does not wind its integrator down while it waits
+    if (_drop_limiting) {
+        limit.throttle_lower = true;
+    }
 
     // clear mask of overridden motors
     _motor_mask_override = 0;
@@ -316,6 +354,38 @@ void AP_MotorsMulticopter::output_min()
 }
 
 // update the throttle input filter
+// collective load-drop limit (MOT_DROP_TIME): true while it may act this loop
+bool AP_MotorsMulticopter::load_drop_active() const
+{
+    // flying, or spooling down from flight (a pilot's zero-throttle slam in STABILIZE asks for ground idle: the spool-down
+    // would otherwise take the collective to zero in MOT_SPOOL_TIM_DN regardless of this limit)
+    if (!is_positive(_drop_time.get()) || !armed() ||
+        (_spool_state != SpoolState::THROTTLE_UNLIMITED && _spool_state != SpoolState::SPOOLING_DOWN)) {
+        return false;
+    }
+    return _drop_gen.get() != 1 || _drop_gen_running;
+}
+
+// hold the fall of the collective's load (throttle^MOT_DROP_EXP, 0..1) to at most 1/MOT_DROP_TIME per second; a rise is
+// never limited
+float AP_MotorsMulticopter::apply_load_drop_limit(float thr)
+{
+    _drop_limiting = false;
+    if (load_drop_active() && is_positive(_dt_s)) {
+        const float e = constrain_float(_drop_exp.get(), 1.0f, 3.0f);
+        const float floor_load = powf(MAX(_drop_last_thr, 0.0f), e) - _dt_s / _drop_time.get();
+        if (is_positive(floor_load)) {
+            const float floor_thr = powf(floor_load, 1.0f / e);
+            if (thr < floor_thr) {
+                thr = floor_thr;
+                _drop_limiting = true;
+            }
+        }
+    }
+    _drop_last_thr = thr;
+    return thr;
+}
+
 void AP_MotorsMulticopter::update_throttle_filter()
 {
     const float last_thr = _throttle_filter.get();
@@ -333,7 +403,10 @@ void AP_MotorsMulticopter::update_throttle_filter()
         _throttle_filter.reset(0.0f);
     }
 
-    float new_thr = _throttle_filter.get();
+    float new_thr = apply_load_drop_limit(_throttle_filter.get());
+    if (!is_equal(new_thr, _throttle_filter.get())) {
+        _throttle_filter.reset(new_thr);
+    }
 
     if (!is_equal(last_thr, new_thr)) {
         _throttle_slew.update(new_thr, AP_HAL::micros());
@@ -396,7 +469,7 @@ void AP_MotorsMulticopter::Log_Write()
         th_limit        : _throttle_limit,
         th_average_max  : _throttle_avg_max,
         th_out          : _throttle_out,
-        mot_fail_flags  : (uint8_t)(_thrust_boost | (_thrust_balanced << 1U)),
+        mot_fail_flags  : (uint8_t)(_thrust_boost | (_thrust_balanced << 1U) | (_drop_limiting << 2U) | (load_drop_active() << 3U)),
     };
     AP::logger().WriteBlock(&pkt_mot, sizeof(pkt_mot));
 }
@@ -703,6 +776,10 @@ void AP_MotorsMulticopter::output_logic()
         const float spool_time = _spool_down_time > minimum_spool_time ? _spool_down_time : _spool_up_time;
         const float spool_step = _dt_s / spool_time;
         _throttle_thrust_max -= spool_step;
+        // the load-drop limit holds the ceiling at the limited collective: ground idle only once the limit lets go
+        if (load_drop_active()) {
+            _throttle_thrust_max = MAX(_throttle_thrust_max, _drop_last_thr);
+        }
 
         // constrain ramp value and update mode
         if (_throttle_thrust_max <= 0.0f) {
